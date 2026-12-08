@@ -7,17 +7,19 @@ import (
 
 	"github.com/AjTopper/vanicare/internal/db"
 	"github.com/AjTopper/vanicare/internal/handlers"
+	"github.com/AjTopper/vanicare/internal/voice"
+	"github.com/AjTopper/vanicare/internal/ws"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
 )
 
 func main() {
-	// Load environment variables from the root .env file (two directories above backend/cmd/api)
-	// Try loading .env from root or current folder
-	// .env is in D:\Hackahon\vanicare\.env (one level up from backend/)
-	if err := godotenv.Load("../.env", ".env"); err != nil {
-		log.Printf("warning: .env not loaded: %v", err)
+	// Load .env from project root (../.env) when running inside backend/, or ./.env otherwise
+	if _, err := os.Stat("../.env"); err == nil {
+		_ = godotenv.Load("../.env")
+	} else {
+		_ = godotenv.Load(".env")
 	}
 
 	dbURL := os.Getenv("DATABASE_URL")
@@ -36,14 +38,21 @@ func main() {
 		port = "8080"
 	}
 
-	// Initialize PostgreSQL (via GORM) and Redis connections; exit immediately if either fails
-	store, err := db.Connect(os.Getenv("DATABASE_URL"), os.Getenv("REDIS_ADDR"))
+	// Initialize PostgreSQL (GORM) + Redis
+	store, err := db.Connect(dbURL, redisAddr)
 	if err != nil {
 		log.Fatalf("startup failed: %v", err)
 	}
 
-	// Inject the database store into our HTTP handlers
-	h := &handlers.Handler{Store: store}
+	// Initialize and start the real-time WebSocket Event Hub in the background
+	hub := ws.NewHub()
+	go hub.Run()
+
+	// Inject both the database Store and the WebSocket Hub into our HTTP handlers
+	h := &handlers.Handler{
+		Store: store,
+		Hub:   hub,
+	}
 
 	// Create a Gin router with default Logger and Recovery middleware
 	r := gin.Default()
@@ -58,6 +67,13 @@ func main() {
 			"redis":  "connected",
 		})
 	})
+
+	// WebSocket endpoint for the live Supervisor & Triage Nurse Console (registered once)
+	r.GET("/ws/dashboard", hub.ServeDashboardWS)
+
+	// WebSocket endpoint for real-time multilingual patient voice calls (Gemini Live Relay)
+	voiceRelay := &voice.Relay{Store: store, Hub: hub}
+	r.GET("/ws/call", voiceRelay.ServeCallWS)
 
 	// Group all hospital receptionist tool and admin endpoints under /api
 	api := r.Group("/api")
@@ -76,8 +92,8 @@ func main() {
 		api.POST("/admin/doctor-delay", h.TriggerDoctorDelay)
 	}
 
-	// Start listening for incoming HTTP requests
-	log.Printf("VaniCare Go API running on :%s", port)
+	// Start listening for incoming HTTP & WebSocket requests
+	log.Printf("VaniCare Go API + Voice Relay running on :%s", port)
 	if err := r.Run(":" + port); err != nil {
 		log.Fatalf("server error: %v", err)
 	}

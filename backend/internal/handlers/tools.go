@@ -9,14 +9,16 @@ import (
 	"github.com/AjTopper/vanicare/internal/db"
 	"github.com/AjTopper/vanicare/internal/guardrails"
 	"github.com/AjTopper/vanicare/internal/models"
+	"github.com/AjTopper/vanicare/internal/ws"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-// Handler holds the shared Store (GORM + Redis) injected into every HTTP route.
+// Handler holds the shared Store (GORM + Redis) and WebSocket Hub injected into every route.
 type Handler struct {
 	Store *db.Store
+	Hub   *ws.Hub
 }
 
 // logAudit writes a structured JSON event to the audit_events table so every safety check,
@@ -46,6 +48,12 @@ func (h *Handler) IdentifyPatient(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+
+	// [NEW] Broadcast to the Supervisor Dashboard that this call entered the IDENTIFICATION stage
+	h.Hub.Emit("JOURNEY_STAGE_UPDATED", req.SessionID, "IDENTIFICATION", gin.H{
+		"full_name": req.FullName,
+		"phone":     req.Phone,
+	})
 
 	// Fast path: exact match on unique phone number
 	var exact models.Patient
@@ -141,8 +149,18 @@ func (h *Handler) BookSlot(c *gin.Context) {
 		return
 	}
 
-	// Step C: Record booking in the governance audit log and return confirmation details
+	// Step C: Record booking in the governance audit log and broadcast live to Nurse Console
 	h.logAudit(req.SessionID, "SLOT_BOOKED", gin.H{"slot_id": bookedSlot.ID, "token": bookedSlot.TokenNumber})
+
+	// [NEW] Broadcast live booking confirmation to Supervisor Dashboard
+	h.Hub.Emit("TOOL_EXECUTED", req.SessionID, "APPOINTMENT", gin.H{
+		"action":       "SLOT_BOOKED",
+		"token_number": bookedSlot.TokenNumber,
+		"doctor":       doc.Name,
+		"location":     doc.FloorRoom,
+		"slot_time":    bookedSlot.SlotTime.Format(time.Kitchen),
+	})
+
 	c.JSON(http.StatusOK, gin.H{
 		"status":       "BOOKED",
 		"token_number": bookedSlot.TokenNumber,
@@ -208,6 +226,13 @@ func (h *Handler) TriggerDoctorDelay(c *gin.Context) {
 		Limit(2).
 		Update("status", "SHADOW_HOLD")
 
+	// [NEW] Broadcast doctor delay cascade event to all connected Supervisor Consoles
+	h.Hub.Emit("DOCTOR_DELAY_CASCADE", "ADMIN", "WAITLIST_REBALANCE", gin.H{
+		"delayed_doctor": doc.Name,
+		"delay_minutes":  doc.DelayMinutes,
+		"backup_doctor":  peer.Name,
+	})
+
 	c.JSON(http.StatusOK, gin.H{
 		"delayed_doctor": doc.Name,
 		"delay_minutes":  doc.DelayMinutes,
@@ -235,11 +260,20 @@ func (h *Handler) EscalateToStaff(c *gin.Context) {
 	// Persist the escalation event in the audit log
 	h.logAudit(req.SessionID, "RED_FLAG_ESCALATION", req)
 
+	whisper := fmt.Sprintf("Incoming %s handoff: %s. Reason: %s.", req.Severity, req.Patient, req.Reason)
+
+	// [NEW] Broadcast high-priority Red-Flag Escalation + 3s Whisper Brief to Nurse Console
+	h.Hub.Emit("RED_FLAG_ESCALATED", req.SessionID, "ESCALATION", gin.H{
+		"booking_frozen": true,
+		"whisper_brief":  whisper,
+		"triage_card":    req,
+	})
+
 	// Return structured payload for the React Supervisor Console and headset Whisper synthesis
 	c.JSON(http.StatusOK, gin.H{
 		"status":         "ESCALATED_TO_TRIAGE_NURSE",
 		"booking_frozen": true,
-		"whisper_brief":  fmt.Sprintf("Incoming %s handoff: %s. Reason: %s.", req.Severity, req.Patient, req.Reason),
+		"whisper_brief":  whisper,
 		"triage_card":    req,
 	})
 }
