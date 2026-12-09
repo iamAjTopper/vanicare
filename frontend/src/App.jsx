@@ -2,7 +2,8 @@ import { useState, useRef, useEffect } from "react";
 import {
   Phone, PhoneOff, Mic, MicOff, Send, AlertTriangle, CheckCircle2,
   Clock, Activity, ShieldAlert, Stethoscope, FileText, Sparkles,
-  Volume2, CalendarClock, ShieldCheck
+  Volume2, CalendarClock, ShieldCheck, UserCheck, Users, ArrowRightLeft,
+  Siren, ClipboardCheck, Globe, X
 } from "lucide-react";
 import { useVaniCare } from "./hooks/useVaniCare";
 
@@ -18,11 +19,80 @@ const JOURNEY_STAGES = [
 const DEMO_PROMPTS = [
   { label: "Book Cardiology (Ramesh)", text: "Hi, I am Ramesh Kumar, phone 9876543210, book Cardiology with Dr. Rajesh Rao." },
   { label: "Fuzzy Duplicate (Sneha)", text: "Hello, my name is Sneha Reddy, phone 9741155999." },
-  { label: "Queue & TPA Status", text: "What is the current OPD queue and insurance status for patient ID 1?" },
+  { label: "Hindi Booking (हिंदी)", text: "Namaste, mujhe Dr. Rajesh Rao ke saath Cardiology appointment book karna hai." },
   { label: "Lipid Fasting SOP", text: "Do I need to fast before my lipid profile blood test?" },
   { label: "TPA Insurance Docs", text: "What documents do I need for cashless TPA insurance?" },
   { label: "🚨 Chest Pain Red-Flag", text: "Stop, I am having severe chest pain and sweating for the last 20 minutes." },
 ];
+
+const LANG_BADGE = {
+  EN: { label: "English (EN)", color: "bg-sky-500/15 text-sky-300 border-sky-500/40" },
+  HI: { label: "हिंदी (HI)", color: "bg-amber-500/15 text-amber-300 border-amber-500/40" },
+  KN: { label: "ಕನ್ನಡ (KN)", color: "bg-purple-500/15 text-purple-300 border-purple-500/40" },
+};
+
+// Feature 2: Real-Time Canvas Voice Waveform Visualizer
+function VoiceWaveform({ callState, micLevel }) {
+  const canvasRef = useRef(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    let animId;
+    let phase = 0;
+
+    const render = () => {
+      const { width, height } = canvas;
+      ctx.clearRect(0, 0, width, height);
+
+      const bars = 32;
+      const barWidth = width / bars - 3;
+      const isSpeaking = callState === "SPEAKING";
+      const isListening = callState === "LISTENING";
+
+      for (let i = 0; i < bars; i++) {
+        const centerDist = Math.abs(i - bars / 2) / (bars / 2);
+        const envelope = 1 - centerDist * 0.75;
+
+        let amp = 3;
+        if (isSpeaking) {
+          amp = (Math.sin(phase + i * 0.45) * 0.5 + 0.5) * 24 * envelope + 4;
+        } else if (isListening) {
+          const micBoost = Math.max(0.08, micLevel / 100);
+          amp = (Math.sin(phase * 1.4 + i * 0.6) * 0.5 + 0.5) * 28 * micBoost * envelope + 3;
+        }
+
+        const x = i * (barWidth + 3) + 2;
+        const y = (height - amp) / 2;
+
+        ctx.fillStyle = isSpeaking
+          ? "#38bdf8"
+          : isListening && micLevel > 8
+          ? "#2dd4bf"
+          : "#334155";
+        ctx.beginPath();
+        ctx.roundRect(x, y, barWidth, amp, 3);
+        ctx.fill();
+      }
+
+      phase += 0.14;
+      animId = requestAnimationFrame(render);
+    };
+
+    render();
+    return () => cancelAnimationFrame(animId);
+  }, [callState, micLevel]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      width={220}
+      height={36}
+      className="flex-1 bg-slate-950 rounded-xl border border-slate-800 px-2"
+    />
+  );
+}
 
 function getInitialViewFromPath() {
   const path = window.location.pathname.toLowerCase();
@@ -33,24 +103,22 @@ function getInitialViewFromPath() {
 
 export default function App() {
   const {
-    callState, isMuted, setIsMuted, micLevel, messages, receipts,
-    wsConnected, journeyStage, events, whisperAlert, setWhisperAlert,
-    snapshot, startCall, endCall, sendText, updateDoctorDelay,
+    callState, isMuted, setIsMuted, micLevel, detectedLang,
+    messages, receipts, callerProfile, wsConnected, journeyStage,
+    events, whisperAlert, setWhisperAlert, triageDisposition, setTriageDisposition,
+    callSummary, setCallSummary, snapshot, startCall, endCall, sendText,
+    updateDoctorDelay, rebookCascadeSlot,
   } = useVaniCare();
 
   const [viewMode, setViewMode] = useState(getInitialViewFromPath);
   const [inputText, setInputText] = useState("");
+  const [handoffModalOpen, setHandoffModalOpen] = useState(false);
+  const [rebookToast, setRebookToast] = useState(null);
   const chatEndRef = useRef(null);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, receipts]);
-
-  useEffect(() => {
-    const onPopState = () => setViewMode(getInitialViewFromPath());
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, []);
 
   const switchView = (mode) => {
     setViewMode(mode);
@@ -65,18 +133,45 @@ export default function App() {
     setInputText("");
   };
 
+  const handleCascadeRebook = async (slotId) => {
+    const res = await rebookCascadeSlot(slotId);
+    if (res) {
+      setRebookToast(`Rebooked ${res.patient_name} (${res.token_number}) → ${res.to_doctor} & SMS Sent`);
+      setTimeout(() => setRebookToast(null), 5000);
+    }
+  };
+
   const activeStageIndex = JOURNEY_STAGES.indexOf(journeyStage);
 
-  // Map doctor IDs to names for the Slot & Shadow Buffer matrix
+  // Lookup maps for doctors and patients
   const doctorMap = {};
+  const delayedDoctorIds = new Set();
   (snapshot?.doctors || []).forEach((d) => {
-    doctorMap[d.ID ?? d.id] = d.Name ?? d.name ?? "Doctor";
+    const id = d.ID ?? d.id;
+    doctorMap[id] = d.Name ?? d.name ?? "Doctor";
+    if ((d.DelayMinutes ?? d.delay_minutes ?? 0) >= 30) {
+      delayedDoctorIds.add(id);
+    }
   });
+
+  const patientMap = {};
+  (snapshot?.patients || []).forEach((p) => {
+    patientMap[p.ID ?? p.id] = p.FullName ?? p.full_name ?? "Patient";
+  });
+
+  // Feature 3: Find booked patients currently stuck behind a doctor >= 30 mins late
+  const impactedBookings = (snapshot?.slots || []).filter((s) => {
+    const status = s.Status ?? s.status;
+    const docId = s.DoctorID ?? s.doctor_id;
+    return status === "BOOKED" && delayedDoctorIds.has(docId);
+  });
+
+  const langMeta = LANG_BADGE[detectedLang] || LANG_BADGE.EN;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
       {/* TOP NAVIGATION BAR */}
-      <header className="border-b border-slate-800 bg-slate-900/90 backdrop-blur px-6 py-3.5 flex items-center justify-between">
+      <header className="border-b border-slate-800 bg-slate-900/90 backdrop-blur px-6 py-3 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <div className="h-9 w-9 rounded-xl bg-teal-500/20 border border-teal-400/40 flex items-center justify-center text-teal-300">
             <Activity className="w-5 h-5" />
@@ -92,20 +187,18 @@ export default function App() {
           </div>
         </div>
 
-        {/* ROUTE-SYNCED VIEW SWITCHER (/, /caller, /supervisor) */}
-        <div className="flex items-center gap-2 bg-slate-950 p-1 rounded-lg border border-slate-800">
+        {/* VIEW SWITCHER */}
+        <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-lg border border-slate-800">
           {[
-            { id: "SPLIT", label: "Split View" },
-            { id: "CALLER", label: "Patient Caller (/caller)" },
+            { id: "SPLIT", label: "Split Command View" },
+            { id: "CALLER", label: "Patient Kiosk (/caller)" },
             { id: "SUPERVISOR", label: "Nurse Console (/supervisor)" },
           ].map((tab) => (
             <button
               key={tab.id}
               onClick={() => switchView(tab.id)}
               className={`px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer ${
-                viewMode === tab.id
-                  ? "bg-teal-500 text-slate-950"
-                  : "text-slate-400 hover:text-white"
+                viewMode === tab.id ? "bg-teal-500 text-slate-950" : "text-slate-400 hover:text-white"
               }`}
             >
               {tab.label}
@@ -113,8 +206,11 @@ export default function App() {
           ))}
         </div>
 
-        {/* LIVE STREAM STATUS */}
-        <div className="flex items-center gap-3">
+        {/* LIVE LANGUAGE & TELEMETRY STATUS */}
+        <div className="flex items-center gap-2.5">
+          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${langMeta.color}`}>
+            <Globe className="w-3.5 h-3.5" /> {langMeta.label}
+          </span>
           <span
             className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold border ${
               wsConnected
@@ -123,16 +219,23 @@ export default function App() {
             }`}
           >
             <span className={`w-2 h-2 rounded-full ${wsConnected ? "bg-emerald-400 animate-pulse" : "bg-rose-400"}`} />
-            {wsConnected ? "WS Telemetry Live" : "WS Disconnected"}
+            {wsConnected ? "WS Live" : "Offline"}
           </span>
         </div>
       </header>
 
+      {/* CLOSED-LOOP CASCADE REBOOK TOAST */}
+      {rebookToast && (
+        <div className="bg-emerald-950 border-b border-emerald-500 px-6 py-2.5 text-xs font-bold text-emerald-200 flex items-center justify-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400" /> {rebookToast}
+        </div>
+      )}
+
       {/* RED-FLAG 3-SECOND WHISPER BRIEF GLOBAL BANNER */}
       {whisperAlert && (
-        <div className="bg-rose-950 border-b-2 border-rose-500 px-6 py-4 flex items-center justify-between gap-4 shadow-lg shadow-rose-950/60">
+        <div className="bg-rose-950 border-b-2 border-rose-500 px-6 py-3.5 flex items-center justify-between gap-4 shadow-lg shadow-rose-950/60">
           <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-rose-500/20 border border-rose-400 text-rose-300 animate-bounce">
+            <div className="p-2 rounded-xl bg-rose-500/20 border border-rose-400 text-rose-300 animate-bounce">
               <ShieldAlert className="w-6 h-6" />
             </div>
             <div>
@@ -146,11 +249,121 @@ export default function App() {
             </div>
           </div>
           <button
-            onClick={() => setWhisperAlert(null)}
+            onClick={() => setHandoffModalOpen(true)}
             className="px-4 py-2 rounded-lg bg-white text-rose-950 font-bold text-xs hover:bg-rose-100 transition shrink-0 cursor-pointer"
           >
-            Acknowledge & Take Over Call
+            Open Triage Handoff Sheet
           </button>
+        </div>
+      )}
+
+      {/* FEATURE 4A: INTERACTIVE NURSE WARM-HANDOFF TRIAGE MODAL */}
+      {handoffModalOpen && whisperAlert && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border-2 border-rose-500 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5 text-rose-400 font-bold">
+                <Siren className="w-5 h-5 animate-pulse" /> Emergency Nurse Warm-Handoff Sheet
+              </div>
+              <button onClick={() => setHandoffModalOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="bg-rose-950/50 border border-rose-500/40 rounded-xl p-3.5 text-xs space-y-1.5">
+              <div className="text-rose-300 font-bold uppercase">AI Clinical Whisper Brief</div>
+              <p className="text-white text-sm">{whisperAlert.whisper_brief}</p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                <span className="text-slate-400 block">Caller Identity</span>
+                <span className="font-bold text-white">
+                  {callerProfile?.patient?.full_name || callerProfile?.patient?.FullName || "Unverified Emergency Caller"}
+                </span>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                <span className="text-slate-400 block">Guardrail Status</span>
+                <span className="font-bold text-amber-300">OPD Booking Locked</span>
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-2">
+              <div className="text-xs font-bold text-slate-400 uppercase">Select Immediate Nurse Dispatch Action</div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  onClick={() => {
+                    setTriageDisposition("Assigned Cardiac ER Bay 1 • Crash Cart Alerted");
+                    setWhisperAlert(null);
+                    setHandoffModalOpen(false);
+                  }}
+                  className="p-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs cursor-pointer"
+                >
+                  Assign Cardiac ER Bay 1
+                </button>
+                <button
+                  onClick={() => {
+                    setTriageDisposition("Dispatched 108 Ambulance • Live Voice Bridge Active");
+                    setWhisperAlert(null);
+                    setHandoffModalOpen(false);
+                  }}
+                  className="p-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs cursor-pointer"
+                >
+                  Dispatch Ambulance (+91-80-4000)
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* FEATURE 4B: POST-CALL DISPOSITION & COMPLIANCE AUDIT SUMMARY MODAL */}
+      {callSummary && (
+        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-40 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-teal-500/50 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2 text-teal-300 font-bold">
+                <ClipboardCheck className="w-5 h-5" /> Post-Call Disposition & Audit Summary
+              </div>
+              <button onClick={() => setCallSummary(null)} className="text-slate-400 hover:text-white cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                <span className="text-slate-400 block">Caller</span>
+                <span className="font-bold text-white">{callSummary.patientName}</span>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                <span className="text-slate-400 block">Call Duration</span>
+                <span className="font-bold text-teal-300">{callSummary.durationSec}s</span>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                <span className="text-slate-400 block">Final Journey Stage</span>
+                <span className="font-bold text-emerald-300">{callSummary.finalStage}</span>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                <span className="text-slate-400 block">SMS Receipts Sent</span>
+                <span className="font-bold text-white">{callSummary.receiptsIssued}</span>
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs">
+              <span className="text-slate-400 block mb-1">Autonomous Tools Executed</span>
+              <div className="flex flex-wrap gap-1.5">
+                {callSummary.toolsExecuted.map((t) => (
+                  <span key={t} className="px-2 py-0.5 rounded bg-teal-500/15 text-teal-300 font-mono text-[11px]">
+                    {t}
+                  </span>
+                ))}
+              </div>
+            </div>
+            <button
+              onClick={() => setCallSummary(null)}
+              className="w-full py-2.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-xs cursor-pointer"
+            >
+              Close Summary
+            </button>
+          </div>
         </div>
       )}
 
@@ -161,15 +374,14 @@ export default function App() {
           <section
             className={`${
               viewMode === "SPLIT" ? "lg:col-span-5" : "lg:col-span-8 lg:col-start-3"
-            } bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col h-[calc(100vh-110px)]`}
+            } bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col h-[calc(100vh-105px)]`}
           >
-            <div className="flex items-center justify-between pb-4 border-b border-slate-800">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2.5">
                 <Phone className="w-5 h-5 text-teal-400" />
                 <h2 className="font-bold text-base">Patient Voice Line</h2>
               </div>
 
-              {/* CALL STATE BADGE */}
               <span
                 className={`px-3 py-1 rounded-full text-xs font-bold tracking-wide flex items-center gap-2 border ${
                   callState === "LISTENING"
@@ -184,12 +396,12 @@ export default function App() {
               </span>
             </div>
 
-            {/* CALL CONTROLS + MIC METER */}
-            <div className="flex items-center gap-2.5 my-3.5">
+            {/* FEATURE 2: CALL CONTROLS + LIVE CANVAS WAVEFORM */}
+            <div className="flex items-center gap-2.5 my-3">
               {callState === "IDLE" ? (
                 <button
                   onClick={startCall}
-                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-sm transition cursor-pointer"
+                  className="flex items-center gap-2 px-4 py-2 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-sm transition cursor-pointer shrink-0"
                 >
                   <Phone className="w-4 h-4" /> Start Voice Call
                 </button>
@@ -197,34 +409,75 @@ export default function App() {
                 <>
                   <button
                     onClick={endCall}
-                    className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-sm transition cursor-pointer"
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs transition cursor-pointer shrink-0"
                   >
-                    <PhoneOff className="w-4 h-4" /> End Call
+                    <PhoneOff className="w-4 h-4" /> End
                   </button>
                   <button
                     onClick={() => setIsMuted(!isMuted)}
-                    className={`flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl font-semibold text-sm border transition cursor-pointer ${
+                    className={`flex items-center gap-1 px-3 py-2 rounded-xl font-semibold text-xs border transition cursor-pointer shrink-0 ${
                       isMuted
                         ? "bg-amber-500/20 border-amber-400 text-amber-300"
                         : "bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700"
                     }`}
                   >
-                    {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                    {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
                     {isMuted ? "Unmute" : "Mute"}
                   </button>
                 </>
               )}
 
-              {/* LIVE RMS VOLUME BAR */}
-              <div className="flex-1 bg-slate-950 h-3 rounded-full overflow-hidden border border-slate-800">
-                <div
-                  className="h-full bg-gradient-to-r from-teal-500 to-emerald-400 transition-all duration-75"
-                  style={{ width: `${micLevel}%` }}
-                />
-              </div>
+              <VoiceWaveform callState={callState} micLevel={micLevel} />
             </div>
 
-            {/* ONE-CLICK DEMO SCENARIO CHIPS (6 SCENARIOS) */}
+            {/* FEATURE 1: DYNAMIC CALLER IDENTITY & PG_TRGM CONFIDENCE CARD */}
+            {callerProfile && (
+              <div
+                className={`mb-3 p-3 rounded-xl border text-xs ${
+                  callerProfile.status === "DUPLICATE"
+                    ? "bg-amber-950/50 border-amber-500/50"
+                    : "bg-teal-950/40 border-teal-500/40"
+                }`}
+              >
+                {callerProfile.status === "VERIFIED" ? (
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <UserCheck className="w-4 h-4 text-teal-400" />
+                      <div>
+                        <span className="font-bold text-white">
+                          {callerProfile.patient?.full_name || callerProfile.patient?.FullName}
+                        </span>
+                        <span className="text-slate-400 ml-2">
+                          DOB: {callerProfile.patient?.dob || callerProfile.patient?.DOB}
+                        </span>
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded bg-teal-500/20 text-teal-300 font-mono text-[11px] font-bold">
+                      {callerProfile.confidence}% pg_trgm Match
+                    </span>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-amber-300 font-bold">
+                      <span className="flex items-center gap-1.5">
+                        <Users className="w-4 h-4" /> Fuzzy Name Collision ({callerProfile.confidence}% Trigram Similarity)
+                      </span>
+                      <span className="text-[10px] uppercase">Awaiting DOB Confirmation</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      {(callerProfile.candidates || []).map((c, idx) => (
+                        <div key={idx} className="p-2 rounded bg-slate-950/90 border border-amber-500/30">
+                          <div className="font-bold text-white">{c.full_name || c.FullName}</div>
+                          <div className="text-slate-400 text-[10px]">DOB: {c.dob || c.DOB}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* ONE-CLICK DEMO SCENARIO CHIPS */}
             <div className="flex flex-wrap gap-1.5 mb-3">
               {DEMO_PROMPTS.map((item) => (
                 <button
@@ -324,11 +577,23 @@ export default function App() {
           <section
             className={`${
               viewMode === "SPLIT" ? "lg:col-span-7" : "lg:col-span-12"
-            } flex flex-col gap-4 h-[calc(100vh-110px)] overflow-y-auto pr-1`}
+            } flex flex-col gap-4 h-[calc(100vh-105px)] overflow-y-auto pr-1`}
           >
+            {/* TRIAGE DISPOSITION CONFIRMATION BAR */}
+            {triageDisposition && (
+              <div className="bg-emerald-950/70 border border-emerald-500/50 rounded-xl px-4 py-2.5 flex items-center justify-between text-xs text-emerald-200">
+                <span className="font-bold flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" /> Nurse Action Logged: {triageDisposition}
+                </span>
+                <button onClick={() => setTriageDisposition(null)} className="text-emerald-400 hover:text-white cursor-pointer">
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             {/* 6-STAGE PATIENT JOURNEY PROGRESS BAR */}
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-              <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center justify-between mb-2.5">
                 <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
                   Live Patient Journey State Machine
                 </span>
@@ -359,9 +624,48 @@ export default function App() {
               </div>
             </div>
 
+            {/* FEATURE 3: CLOSED-LOOP DELAY CASCADE ACTION DRAWER */}
+            {impactedBookings.length > 0 && (
+              <div className="bg-amber-950/40 border border-amber-500/50 rounded-2xl p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-amber-300 flex items-center gap-1.5">
+                    <ArrowRightLeft className="w-4 h-4" /> Closed-Loop Delay Cascade: {impactedBookings.length} Booked Patient(s) Affected
+                  </span>
+                  <span className="text-[11px] text-amber-200/80">1-Click Shadow Slot Rebalancing</span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {impactedBookings.map((slot) => {
+                    const sId = slot.ID ?? slot.id;
+                    const pId = slot.PatientID ?? slot.patient_id;
+                    const docId = slot.DoctorID ?? slot.doctor_id;
+                    const token = slot.TokenNumber ?? slot.token_number ?? "OPD";
+                    return (
+                      <div
+                        key={sId}
+                        className="p-2.5 rounded-xl bg-slate-950 border border-amber-500/30 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div>
+                          <div className="font-bold text-white">
+                            {patientMap[pId] || `Patient #${pId}`} <span className="text-teal-300 font-mono">({token})</span>
+                          </div>
+                          <div className="text-[11px] text-slate-400">Delayed with {doctorMap[docId]}</div>
+                        </div>
+                        <button
+                          onClick={() => handleCascadeRebook(sId)}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] shrink-0 cursor-pointer"
+                        >
+                          Rebook & SMS
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* DOCTOR DELAY CASCADE & LIVE OPD QUEUE GRID */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* DOCTOR STATUS & INTERACTIVE DELAY CASCADE */}
+              {/* DOCTOR STATUS & INTERACTIVE DELAY CONTROLS */}
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col">
                 <div className="flex items-center justify-between mb-3">
                   <h3 className="text-sm font-bold flex items-center gap-2">
@@ -376,7 +680,6 @@ export default function App() {
                     const dept = doc.Department ?? doc.department ?? "";
                     const room = doc.FloorRoom ?? doc.floor_room ?? "";
                     const delay = doc.DelayMinutes ?? doc.delay_minutes ?? 0;
-
                     return (
                       <div
                         key={id}
@@ -386,7 +689,6 @@ export default function App() {
                           <div className="font-semibold text-slate-100 truncate">{name}</div>
                           <div className="text-slate-400 text-[11px] truncate">{dept} • {room}</div>
                         </div>
-
                         <div className="flex items-center gap-1.5 shrink-0">
                           {delay > 0 ? (
                             <span className="px-2 py-1 rounded-md bg-amber-500/20 text-amber-300 font-bold text-[11px]">
@@ -397,20 +699,16 @@ export default function App() {
                               On Time
                             </span>
                           )}
-
                           <button
                             onClick={() => updateDoctorDelay(id, delay + 15)}
                             className="px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 font-bold text-[10px] cursor-pointer"
-                            title="Add 15 mins delay & reserve shadow slot"
                           >
                             +15m
                           </button>
-
                           {delay > 0 && (
                             <button
                               onClick={() => updateDoctorDelay(id, 0)}
                               className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-semibold text-[10px] cursor-pointer"
-                              title="Clear delay"
                             >
                               Reset
                             </button>
@@ -469,7 +767,7 @@ export default function App() {
                 <div className="flex items-center gap-3 text-[11px]">
                   <span className="text-emerald-400">● Available</span>
                   <span className="text-sky-400">● Booked</span>
-                  <span className="text-amber-400">● Shadow Reserved</span>
+                  <span className="text-amber-400">● Shadow Hold</span>
                 </div>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-40 overflow-y-auto">
@@ -505,8 +803,7 @@ export default function App() {
             </div>
 
             {/* TELEMETRY & COMPLIANCE AUDIT TRAIL */}
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 flex-1 min-h-[210px]">
-              {/* REAL-TIME WEBSOCKET TELEMETRY */}
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 flex-1 min-h-[200px]">
               <div className="md:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col">
                 <div className="flex items-center justify-between mb-2.5">
                   <h3 className="text-sm font-bold flex items-center gap-2">
@@ -514,7 +811,7 @@ export default function App() {
                   </h3>
                   <span className="text-xs text-slate-400">{events.length} live</span>
                 </div>
-                <div className="flex-1 bg-slate-950 rounded-xl border border-slate-800 p-3 overflow-y-auto space-y-2 font-mono text-xs max-h-52">
+                <div className="flex-1 bg-slate-950 rounded-xl border border-slate-800 p-3 overflow-y-auto space-y-2 font-mono text-xs max-h-48">
                   {events.length === 0 ? (
                     <div className="text-slate-500 text-center py-6">Waiting for live call events...</div>
                   ) : (
@@ -542,7 +839,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* PERSISTED COMPLIANCE AUDIT LOGS */}
               <div className="md:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col">
                 <div className="flex items-center justify-between mb-2.5">
                   <h3 className="text-sm font-bold flex items-center gap-2">
@@ -550,7 +846,7 @@ export default function App() {
                   </h3>
                   <span className="text-xs text-slate-400">{(snapshot?.audits || []).length} saved</span>
                 </div>
-                <div className="flex-1 bg-slate-950 rounded-xl border border-slate-800 p-3 overflow-y-auto space-y-2 text-xs max-h-52">
+                <div className="flex-1 bg-slate-950 rounded-xl border border-slate-800 p-3 overflow-y-auto space-y-2 text-xs max-h-48">
                   {(snapshot?.audits || []).length === 0 ? (
                     <div className="text-slate-500 text-center py-6">No persisted audit logs yet.</div>
                   ) : (

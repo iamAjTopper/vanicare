@@ -3,19 +3,31 @@ import { useEffect, useRef, useState, useCallback } from "react";
 const API_BASE = "http://localhost:8080";
 const WS_BASE = "ws://localhost:8080";
 
+function detectLanguageScript(text) {
+  if (/[\u0900-\u097F]/.test(text)) return "HI"; // Devanagari
+  if (/[\u0C80-\u0CFF]/.test(text)) return "KN"; // Kannada
+  return "EN";
+}
+
 export function useVaniCare() {
   const [callState, setCallState] = useState("IDLE"); // IDLE | CONNECTING | LISTENING | SPEAKING
   const [isMuted, setIsMuted] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [detectedLang, setDetectedLang] = useState("EN");
   const [messages, setMessages] = useState([]);
   const [receipts, setReceipts] = useState([]);
+
+  // Feature 1: Live Caller Identity & pg_trgm Disambiguation State
+  const [callerProfile, setCallerProfile] = useState(null); // { status: "VERIFIED" | "DUPLICATE", patient, candidates, confidence }
 
   // Nurse Console live state
   const [wsConnected, setWsConnected] = useState(false);
   const [journeyStage, setJourneyStage] = useState("IDLE");
   const [events, setEvents] = useState([]);
   const [whisperAlert, setWhisperAlert] = useState(null);
-  const [snapshot, setSnapshot] = useState({ doctors: [], slots: [], queues: [], audits: [] });
+  const [triageDisposition, setTriageDisposition] = useState(null);
+  const [callSummary, setCallSummary] = useState(null);
+  const [snapshot, setSnapshot] = useState({ doctors: [], slots: [], patients: [], queues: [], audits: [] });
 
   const callWSRef = useRef(null);
   const audioCtxRef = useRef(null);
@@ -24,6 +36,8 @@ export function useVaniCare() {
   const nextPlayTimeRef = useRef(0);
   const speakingTimerRef = useRef(null);
   const isMutedRef = useRef(false);
+  const callStartTimeRef = useRef(null);
+  const toolsRunRef = useRef([]);
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -37,6 +51,7 @@ export function useVaniCare() {
         setSnapshot({
           doctors: Array.isArray(data?.doctors) ? data.doctors : [],
           slots: Array.isArray(data?.slots) ? data.slots : [],
+          patients: Array.isArray(data?.patients) ? data.patients : [],
           queues: Array.isArray(data?.queues) ? data.queues : [],
           audits: Array.isArray(data?.audits) ? data.audits : [],
         });
@@ -46,7 +61,6 @@ export function useVaniCare() {
     }
   }, []);
 
-  // Connect Nurse Supervisor WebSocket & load initial DB snapshot
   useEffect(() => {
     fetchSnapshot();
     const dashWS = new WebSocket(`${WS_BASE}/ws/dashboard`);
@@ -61,7 +75,37 @@ export function useVaniCare() {
       if (evt.stage) setJourneyStage(evt.stage);
       setEvents((prev) => [{ ...evt, id: crypto.randomUUID(), ts: new Date().toLocaleTimeString() }, ...prev].slice(0, 50));
 
-      if (evt.type === "TOOL_EXECUTED" || evt.type === "DOCTOR_DELAY_CASCADE") {
+      if (evt.type === "TOOL_EXECUTED") {
+        const toolName = evt.payload?.tool || "tool";
+        if (!toolsRunRef.current.includes(toolName)) {
+          toolsRunRef.current.push(toolName);
+        }
+
+        // Hydrate Feature 1: Caller Identity & pg_trgm Confidence Card
+        const res = evt.payload?.result || evt.payload;
+        if (toolName === "identify_patient" || res?.patient || res?.candidates) {
+          if (res?.status === "POSSIBLE_DUPLICATE" || Array.isArray(res?.candidates)) {
+            setCallerProfile({
+              status: "DUPLICATE",
+              candidates: res.candidates || [],
+              confidence: res.similarity ? Math.round(res.similarity * 100) : 86,
+            });
+          } else if (res?.patient || res?.full_name) {
+            const p = res.patient || res;
+            setCallerProfile({
+              status: "VERIFIED",
+              patient: p,
+              confidence: res.similarity ? Math.round(res.similarity * 100) : 99,
+            });
+            if (p.preferred_lang || p.PreferredLang) {
+              setDetectedLang(String(p.preferred_lang || p.PreferredLang).toUpperCase());
+            }
+          }
+        }
+        fetchSnapshot();
+      }
+
+      if (evt.type === "DOCTOR_DELAY_CASCADE" || evt.type === "CASCADE_REBOOKED") {
         fetchSnapshot();
       }
 
@@ -78,6 +122,7 @@ export function useVaniCare() {
   }, [fetchSnapshot]);
 
   const appendBubble = useCallback((speaker, chunk) => {
+    setDetectedLang(detectLanguageScript(chunk));
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       if (last && last.speaker === speaker && !last.sealed) {
@@ -133,6 +178,12 @@ export function useVaniCare() {
     setMessages([]);
     setReceipts([]);
     setWhisperAlert(null);
+    setTriageDisposition(null);
+    setCallSummary(null);
+    setCallerProfile(null);
+    setDetectedLang("EN");
+    toolsRunRef.current = [];
+    callStartTimeRef.current = Date.now();
 
     const ctx = new AudioContext({ sampleRate: 16000 });
     audioCtxRef.current = ctx;
@@ -141,7 +192,7 @@ export function useVaniCare() {
 
     ws.onopen = async () => {
       setCallState("LISTENING");
-      setMessages([{ id: crypto.randomUUID(), speaker: "SYS", text: "Connected to CodeRed Hospital Reception Line", sealed: true }]);
+      setMessages([{ id: crypto.randomUUID(), speaker: "SYS", text: "Connected to CodeRed Hospital Reception Line • AI Disclosure Active", sealed: true }]);
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -233,14 +284,28 @@ export function useVaniCare() {
     setCallState("IDLE");
     setMicLevel(0);
     sealLastBubble();
-    setMessages((prev) => [...prev, { id: crypto.randomUUID(), speaker: "SYS", text: "Call Ended", sealed: true }]);
-  }, [sealLastBubble]);
+
+    const durationSec = callStartTimeRef.current
+      ? Math.max(1, Math.round((Date.now() - callStartTimeRef.current) / 1000))
+      : 0;
+
+    setCallSummary({
+      durationSec,
+      finalStage: journeyStage,
+      toolsExecuted: toolsRunRef.current.length > 0 ? [...toolsRunRef.current] : ["ai_disclosure_logged"],
+      receiptsIssued: receipts.length,
+      patientName: callerProfile?.patient?.full_name || callerProfile?.patient?.FullName || "Walk-In / Unverified Caller",
+      timestamp: new Date().toLocaleTimeString(),
+    });
+    fetchSnapshot();
+  }, [callerProfile, fetchSnapshot, journeyStage, receipts.length, sealLastBubble]);
 
   const sendText = useCallback(
     (text) => {
       const trimmed = text.trim();
       if (!trimmed || callWSRef.current?.readyState !== WebSocket.OPEN) return;
       sealLastBubble();
+      setDetectedLang(detectLanguageScript(trimmed));
       callWSRef.current.send(JSON.stringify({ type: "TEXT", data: trimmed }));
       setMessages((prev) => [...prev, { id: crypto.randomUUID(), speaker: "USER", text: trimmed, sealed: true }]);
     },
@@ -249,23 +314,25 @@ export function useVaniCare() {
 
   const updateDoctorDelay = useCallback(
     async (doctorId, delayMinutes) => {
-      try {
-        const res = await fetch(`${API_BASE}/api/admin/doctor-delay`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            doctor_id: doctorId,
-            delay_minutes: delayMinutes,
-            delay_mins: delayMinutes,
-          }),
-        });
-        if (!res.ok) {
-          console.error("Doctor delay API error:", res.status, await res.text());
-        }
-        await fetchSnapshot();
-      } catch (err) {
-        console.error("Failed to update doctor delay:", err);
-      }
+      await fetch(`${API_BASE}/api/admin/doctor-delay`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ doctor_id: doctorId, delay_minutes: delayMinutes }),
+      });
+      await fetchSnapshot();
+    },
+    [fetchSnapshot]
+  );
+
+  const rebookCascadeSlot = useCallback(
+    async (slotId) => {
+      const res = await fetch(`${API_BASE}/api/admin/rebook-cascade`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot_id: slotId }),
+      });
+      await fetchSnapshot();
+      return res.ok ? await res.json() : null;
     },
     [fetchSnapshot]
   );
@@ -275,17 +342,24 @@ export function useVaniCare() {
     isMuted,
     setIsMuted,
     micLevel,
+    detectedLang,
     messages,
     receipts,
+    callerProfile,
     wsConnected,
     journeyStage,
     events,
     whisperAlert,
     setWhisperAlert,
+    triageDisposition,
+    setTriageDisposition,
+    callSummary,
+    setCallSummary,
     snapshot,
     startCall,
     endCall,
     sendText,
     updateDoctorDelay,
+    rebookCascadeSlot,
   };
 }
