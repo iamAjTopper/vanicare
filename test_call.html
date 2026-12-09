@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>VaniCare Live Voice & Nurse Console</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0b1120; color: #f8fafc; display: flex; gap: 20px; padding: 20px; margin: 0; height: 100vh; }
+    .panel { flex: 1; background: #131c31; border-radius: 14px; padding: 20px; border: 1px solid #23304d; display: flex; flex-direction: column; }
+    .header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+    h2 { margin: 0; font-size: 18px; }
+
+    /* Live Status Pill */
+    .status-pill { padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: 0.5px; display: inline-flex; align-items: center; gap: 8px; background: #1e293b; color: #94a3b8; border: 1px solid #334155; }
+    .status-pill.listening { background: #064e3b; color: #34d399; border-color: #10b981; box-shadow: 0 0 12px rgba(16,185,129,0.25); }
+    .status-pill.speaking { background: #1e3a8a; color: #60a5fa; border-color: #3b82f6; box-shadow: 0 0 12px rgba(59,130,246,0.25); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+
+    /* Controls & Mic Meter */
+    .controls { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
+    button { background: #14b8a6; color: #042f2e; font-weight: 700; border: none; padding: 10px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    button.stop { background: #ef4444; color: white; }
+    button.mute { background: #334155; color: #f8fafc; }
+    button.mute.active { background: #f59e0b; color: #000; }
+
+    .meter-wrap { flex: 1; background: #090d16; height: 12px; border-radius: 999px; overflow: hidden; border: 1px solid #1e293b; }
+    .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #10b981, #34d399); transition: width 0.06s linear; }
+
+    .text-row { display: flex; gap: 8px; margin-bottom: 14px; }
+    input { flex: 1; background: #090d16; color: #f8fafc; border: 1px solid #23304d; padding: 10px 12px; border-radius: 8px; font-size: 13px; }
+
+    /* Chat Bubbles */
+    .chat-box { flex: 1; background: #090d16; border-radius: 10px; padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; border: 1px solid #1e293b; }
+    .msg { max-width: 85%; padding: 10px 14px; border-radius: 12px; font-size: 14px; line-height: 1.45; }
+    .msg.ai { align-self: flex-start; background: #1e293b; color: #e2e8f0; border-bottom-left-radius: 2px; }
+    .msg.user { align-self: flex-end; background: #0f766e; color: #f0fdfa; border-bottom-right-radius: 2px; }
+    .msg.sys { align-self: center; background: #172033; color: #94a3b8; font-size: 12px; padding: 5px 12px; border-radius: 999px; }
+    .msg.receipt { align-self: stretch; max-width: 100%; background: #064e3b; border: 1px solid #10b981; color: #ecfdf5; font-family: monospace; font-size: 12px; }
+
+    /* Right Console */
+    pre { flex: 1; background: #090d16; padding: 12px; border-radius: 10px; overflow-y: auto; white-space: pre-wrap; font-size: 12px; color: #cbd5e1; border: 1px solid #1e293b; margin: 0; }
+    .alert { background: #7f1d1d; border: 1px solid #ef4444; padding: 14px; border-radius: 10px; margin-bottom: 12px; display: none; font-weight: 600; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <!-- LEFT: CALLER SIMULATOR -->
+  <div class="panel">
+    <div class="header-row">
+      <h2>📞 Patient Caller Simulator</h2>
+      <div id="callStatePill" class="status-pill"><span class="dot"></span><span id="callStateText">IDLE</span></div>
+    </div>
+
+    <div class="controls">
+      <button id="btnStart">Start Call</button>
+      <button id="btnMute" class="mute" disabled>Mute Mic</button>
+      <button id="btnStop" class="stop" disabled>End Call</button>
+      <div class="meter-wrap" title="Live Microphone Input Level">
+        <div id="micMeter" class="meter-fill"></div>
+      </div>
+    </div>
+
+    <div class="text-row">
+      <input id="txtInput" placeholder="Type message (e.g., I am Ramesh Kumar, phone +919876543210, book Cardiology)..." />
+      <button id="btnSend">Send</button>
+    </div>
+
+    <div id="chatBox" class="chat-box"></div>
+  </div>
+
+  <!-- RIGHT: NURSE SUPERVISOR CONSOLE -->
+  <div class="panel">
+    <div class="header-row">
+      <h2>🩺 Nurse Supervisor Console (Live WS)</h2>
+      <span id="wsBadge" class="status-pill listening"><span class="dot"></span>LIVE STREAM</span>
+    </div>
+    <div id="whisperBox" class="alert"></div>
+    <pre id="dashLog"></pre>
+  </div>
+
+  <script>
+    const chatBox = document.getElementById("chatBox");
+    const dashLog = document.getElementById("dashLog");
+    const whisperBox = document.getElementById("whisperBox");
+    const pill = document.getElementById("callStatePill");
+    const pillText = document.getElementById("callStateText");
+    const micMeter = document.getElementById("micMeter");
+
+    let activeBubble = null;
+    let activeSpeaker = null;
+    let isMuted = false;
+
+    function setCallState(mode) {
+      pill.className = "status-pill";
+      if (mode === "LISTENING") {
+        pill.classList.add("listening");
+        pillText.textContent = isMuted ? "MIC MUTED" : "LISTENING TO YOU";
+      } else if (mode === "SPEAKING") {
+        pill.classList.add("speaking");
+        pillText.textContent = "VANICARE SPEAKING";
+      } else {
+        pillText.textContent = mode;
+      }
+    }
+
+    function appendTranscript(speaker, chunk) {
+      if (activeSpeaker !== speaker || !activeBubble) {
+        activeSpeaker = speaker;
+        activeBubble = document.createElement("div");
+        activeBubble.className = speaker === "AI" ? "msg ai" : "msg user";
+        activeBubble.textContent = (speaker === "AI" ? "🤖 " : "🧑 ") + chunk;
+        chatBox.appendChild(activeBubble);
+      } else {
+        activeBubble.textContent += chunk;
+      }
+      chatBox.scrollTop = chatBox.scrollHeight;
+    }
+
+    function addSystemPill(text) {
+      activeSpeaker = null;
+      activeBubble = null;
+      const el = document.createElement("div");
+      el.className = "msg sys";
+      el.textContent = text;
+      chatBox.appendChild(el);
+      chatBox.scrollTop = chatBox.scrollHeight;
+    }
+
+    // Nurse Console WebSocket
+    const dashWS = new WebSocket("ws://localhost:8080/ws/dashboard");
+    dashWS.onmessage = (e) => {
+      const evt = JSON.parse(e.data);
+      // Skip noisy per-word transcript deltas on the right panel so tool/journey events stay crisp
+      if (evt.type === "TRANSCRIPT_DELTA") return;
+      dashLog.textContent += `[${evt.stage}] ${evt.type}\n${JSON.stringify(evt.payload, null, 2)}\n\n`;
+      dashLog.scrollTop = dashLog.scrollHeight;
+
+      if (evt.type === "RED_FLAG_ESCALATED") {
+        whisperBox.style.display = "block";
+        whisperBox.textContent = "🚨 3s WHISPER BRIEF: " + evt.payload.whisper_brief;
+        speechSynthesis.speak(new SpeechSynthesisUtterance(evt.payload.whisper_brief));
+      }
+    };
+
+    let callWS, audioCtx, mediaStream, processor, speakingTimer;
+    let nextPlayTime = 0;
+
+    function playPCM24k(base64Data) {
+      setCallState("SPEAKING");
+      clearTimeout(speakingTimer);
+
+      const bin = atob(base64Data);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const int16 = new Int16Array(bytes.buffer);
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
+
+      const buf = audioCtx.createBuffer(1, float32.length, 24000);
+      buf.getChannelData(0).set(float32);
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+
+      const now = audioCtx.currentTime;
+      if (nextPlayTime < now) nextPlayTime = now;
+      src.start(nextPlayTime);
+      nextPlayTime += buf.duration;
+
+      // Switch pill back to LISTENING right after the last scheduled audio chunk finishes
+      const remainingMs = Math.max(150, (nextPlayTime - audioCtx.currentTime) * 1000 + 120);
+      speakingTimer = setTimeout(() => {
+        if (callWS?.readyState === WebSocket.OPEN) setCallState("LISTENING");
+      }, remainingMs);
+    }
+
+    document.getElementById("btnStart").onclick = async () => {
+      setCallState("CONNECTING...");
+      audioCtx = new AudioContext({ sampleRate: 16000 });
+      callWS = new WebSocket("ws://localhost:8080/ws/call");
+
+      callWS.onopen = async () => {
+        document.getElementById("btnStart").disabled = true;
+        document.getElementById("btnStop").disabled = false;
+        document.getElementById("btnMute").disabled = false;
+        addSystemPill("Connected to VaniCare Reception Line");
+        setCallState("LISTENING");
+
+        // Request mic with browser Echo Cancellation + Noise Suppression enabled
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
+        });
+
+        const source = audioCtx.createMediaStreamSource(mediaStream);
+        processor = audioCtx.createScriptProcessor(1024, 1, 1);
+        source.connect(processor);
+        processor.connect(audioCtx.destination);
+
+        let isSpeaking = false;
+        let silenceStart = 0;
+        // Keep last 3 chunks (~190ms) so soft starting consonants ("S" in Stop, "F" in Fast) are never clipped
+        const preRollBuffer = [];
+
+        function floatToPCM16Base64(f32) {
+          const i16 = new Int16Array(f32.length);
+          for (let i = 0; i < f32.length; i++) {
+            i16[i] = Math.max(-1, Math.min(1, f32[i])) * 32767;
+          }
+          return btoa(String.fromCharCode(...new Uint8Array(i16.buffer)));
+        }
+
+        processor.onaudioprocess = (e) => {
+          if (callWS.readyState !== WebSocket.OPEN) return;
+          const f32 = new Float32Array(e.inputBuffer.getChannelData(0));
+
+          let sum = 0;
+          for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+          const rms = Math.sqrt(sum / f32.length);
+          micMeter.style.width = isMuted ? "0%" : Math.min(100, Math.round(rms * 450)) + "%";
+
+          if (isMuted) return;
+
+          if (rms >= 0.008) {
+            if (!isSpeaking) {
+              isSpeaking = true;
+              // Flush the 200ms pre-roll audio first so the very first syllable is intact
+              while (preRollBuffer.length > 0) {
+                callWS.send(JSON.stringify({ type: "AUDIO", data: preRollBuffer.shift() }));
+              }
+            }
+            silenceStart = 0;
+            callWS.send(JSON.stringify({ type: "AUDIO", data: floatToPCM16Base64(f32) }));
+          } else if (isSpeaking) {
+            // Keep streaming natural inter-word audio so mid-sentence pauses don't chop words
+            callWS.send(JSON.stringify({ type: "AUDIO", data: floatToPCM16Base64(f32) }));
+            if (!silenceStart) silenceStart = performance.now();
+            if (performance.now() - silenceStart > 700) {
+              isSpeaking = false;
+              silenceStart = 0;
+              callWS.send(JSON.stringify({ type: "AUDIO_END" }));
+            }
+          } else {
+            // Maintain a rolling 3-chunk pre-roll buffer while idle
+            preRollBuffer.push(floatToPCM16Base64(f32));
+            if (preRollBuffer.length > 3) preRollBuffer.shift();
+          }
+        };
+      };
+
+      callWS.onmessage = (e) => {
+        const msg = JSON.parse(e.data);
+        if (msg.type === "AUDIO_CHUNK") playPCM24k(msg.data);
+        else if (msg.type === "CLEAR_AUDIO") {
+          nextPlayTime = 0;
+          clearTimeout(speakingTimer);
+          setCallState("LISTENING");
+          addSystemPill("⚡ Barge-In: Listening to you");
+        }
+        else if (msg.type === "AI_TRANSCRIPT") appendTranscript("AI", msg.text);
+        else if (msg.type === "USER_TRANSCRIPT") appendTranscript("USER", msg.text);
+        else if (msg.type === "CROSS_CHANNEL_RECEIPT") {
+          activeSpeaker = null; activeBubble = null;
+          const card = document.createElement("div");
+          card.className = "msg receipt";
+          card.textContent = "📱 SMS / WHATSAPP RECEIPT:\n" + JSON.stringify(msg.receipt, null, 2);
+          chatBox.appendChild(card);
+        }
+      };
+    };
+
+    document.getElementById("btnMute").onclick = () => {
+      isMuted = !isMuted;
+      const btn = document.getElementById("btnMute");
+      btn.textContent = isMuted ? "Unmute Mic" : "Mute Mic";
+      btn.classList.toggle("active", isMuted);
+      if (pillText.textContent !== "VANICARE SPEAKING") setCallState("LISTENING");
+    };
+
+    function sendTypedMessage() {
+      const input = document.getElementById("txtInput");
+      const val = input.value.trim();
+      if (val && callWS?.readyState === WebSocket.OPEN) {
+        callWS.send(JSON.stringify({ type: "TEXT", data: val }));
+        appendTranscript("USER", val);
+        activeSpeaker = null; activeBubble = null;
+        input.value = "";
+      }
+    }
+
+    document.getElementById("btnSend").onclick = sendTypedMessage;
+    document.getElementById("txtInput").onkeydown = (e) => { if (e.key === "Enter") sendTypedMessage(); };
+
+    document.getElementById("btnStop").onclick = () => {
+      processor?.disconnect();
+      mediaStream?.getTracks().forEach(t => t.stop());
+      callWS?.close();
+      micMeter.style.width = "0%";
+      setCallState("IDLE");
+      addSystemPill("Call Ended");
+      document.getElementById("btnStart").disabled = false;
+      document.getElementById("btnStop").disabled = true;
+      document.getElementById("btnMute").disabled = true;
+    };
+  </script>
+</body>
+</html>

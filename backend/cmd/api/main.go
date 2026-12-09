@@ -68,7 +68,7 @@ func main() {
 		})
 	})
 
-	// WebSocket endpoint for the live Supervisor & Triage Nurse Console (registered once)
+	// WebSocket endpoint for the live Supervisor & Triage Nurse Console
 	r.GET("/ws/dashboard", hub.ServeDashboardWS)
 
 	// WebSocket endpoint for real-time multilingual patient voice calls (Gemini Live Relay)
@@ -78,6 +78,8 @@ func main() {
 	// Group all hospital receptionist tool and admin endpoints under /api
 	api := r.Group("/api")
 	{
+		// Initial snapshot of doctors, slots, queues, and audit logs for the Nurse Console
+		api.GET("/dashboard/snapshot", h.GetDashboardSnapshot)
 		// Patient identification & fuzzy duplicate check
 		api.POST("/tools/identify-patient", h.IdentifyPatient)
 		// Phonetic check + row-locked appointment booking

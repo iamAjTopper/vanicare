@@ -277,3 +277,26 @@ func (h *Handler) EscalateToStaff(c *gin.Context) {
 		"triage_card":    req,
 	})
 }
+
+// GetDashboardSnapshot returns current doctors, slots, live billing/OPD queues, and recent audit logs
+// so the Nurse Supervisor Console hydrates immediately on page load without waiting for a live call.
+func (h *Handler) GetDashboardSnapshot(c *gin.Context) {
+	var doctors []models.Doctor
+	h.Store.DB.Order("id asc").Find(&doctors)
+
+	var slots []models.Slot
+	h.Store.DB.Order("slot_time asc").Limit(30).Find(&slots)
+
+	var queues []models.BillingQueue
+	h.Store.DB.Order("id asc").Find(&queues)
+
+	var audits []models.AuditEvent
+	h.Store.DB.Order("created_at desc").Limit(20).Find(&audits)
+
+	c.JSON(http.StatusOK, gin.H{
+		"doctors": doctors,
+		"slots":   slots,
+		"queues":  queues,
+		"audits":  audits,
+	})
+}
