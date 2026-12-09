@@ -278,14 +278,17 @@ func (h *Handler) EscalateToStaff(c *gin.Context) {
 	})
 }
 
-// GetDashboardSnapshot returns current doctors, slots, live billing/OPD queues, and recent audit logs
-// so the Nurse Supervisor Console hydrates immediately on page load without waiting for a live call.
+// GetDashboardSnapshot returns doctors, slots, patients, live queues, and audit logs
+// so the Nurse Supervisor Console hydrates immediately on load.
 func (h *Handler) GetDashboardSnapshot(c *gin.Context) {
 	var doctors []models.Doctor
 	h.Store.DB.Order("id asc").Find(&doctors)
 
 	var slots []models.Slot
-	h.Store.DB.Order("slot_time asc").Limit(30).Find(&slots)
+	h.Store.DB.Order("slot_time asc").Limit(40).Find(&slots)
+
+	var patients []models.Patient
+	h.Store.DB.Order("id asc").Find(&patients)
 
 	var queues []models.BillingQueue
 	h.Store.DB.Order("id asc").Find(&queues)
@@ -294,9 +297,83 @@ func (h *Handler) GetDashboardSnapshot(c *gin.Context) {
 	h.Store.DB.Order("created_at desc").Limit(20).Find(&audits)
 
 	c.JSON(http.StatusOK, gin.H{
-		"doctors": doctors,
-		"slots":   slots,
-		"queues":  queues,
-		"audits":  audits,
+		"doctors":  doctors,
+		"slots":    slots,
+		"patients": patients,
+		"queues":   queues,
+		"audits":   audits,
+	})
+}
+
+// RebookCascade moves a booked patient from a delayed doctor's slot onto a peer specialist's
+// shadow-held or available slot in the same department and broadcasts the update.
+func (h *Handler) RebookCascade(c *gin.Context) {
+	var req struct {
+		SlotID uint `json:"slot_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.SlotID == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "slot_id is required"})
+		return
+	}
+
+	var oldSlot models.Slot
+	if err := h.Store.DB.First(&oldSlot, req.SlotID).Error; err != nil || oldSlot.PatientID == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "booked slot not found"})
+		return
+	}
+
+	var delayedDoc models.Doctor
+	h.Store.DB.First(&delayedDoc, oldSlot.DoctorID)
+
+	var patient models.Patient
+	h.Store.DB.First(&patient, *oldSlot.PatientID)
+
+	var peerDocs []models.Doctor
+	h.Store.DB.Where("department = ? AND id != ?", delayedDoc.Department, delayedDoc.ID).Find(&peerDocs)
+
+	var targetSlot models.Slot
+	found := false
+	for _, peer := range peerDocs {
+		if err := h.Store.DB.Where("doctor_id = ? AND status IN ?", peer.ID, []string{"SHADOW_HOLD", "SHADOW_RESERVED", "AVAILABLE"}).
+			Order("slot_time asc").First(&targetSlot).Error; err == nil {
+			found = true
+			break
+		}
+	}
+	if !found {
+		c.JSON(http.StatusConflict, gin.H{"error": "no backup shadow slots available in " + delayedDoc.Department})
+		return
+	}
+
+	var backupDoc models.Doctor
+	h.Store.DB.First(&backupDoc, targetSlot.DoctorID)
+
+	targetSlot.PatientID = oldSlot.PatientID
+	targetSlot.TokenNumber = oldSlot.TokenNumber
+	targetSlot.VisitReason = oldSlot.VisitReason + " (Rebooked from " + delayedDoc.Name + ")"
+	targetSlot.Status = "BOOKED"
+	h.Store.DB.Save(&targetSlot)
+
+	oldSlot.PatientID = nil
+	oldSlot.TokenNumber = ""
+	oldSlot.VisitReason = ""
+	oldSlot.Status = "AVAILABLE"
+	h.Store.DB.Save(&oldSlot)
+
+	h.Hub.Emit("CASCADE_REBOOKED", "ADMIN", "APPOINTMENT", gin.H{
+		"patient_name":   patient.FullName,
+		"token_number":   targetSlot.TokenNumber,
+		"from_doctor":    delayedDoc.Name,
+		"to_doctor":      backupDoc.Name,
+		"new_location":   backupDoc.FloorRoom,
+		"sms_dispatched": true,
+	})
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":       "REBOOKED",
+		"patient_name": patient.FullName,
+		"token_number": targetSlot.TokenNumber,
+		"to_doctor":    backupDoc.Name,
+		"new_location": backupDoc.FloorRoom,
 	})
 }

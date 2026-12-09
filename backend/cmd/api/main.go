@@ -92,6 +92,8 @@ func main() {
 		api.POST("/tools/escalate", h.EscalateToStaff)
 		// Supervisor dashboard trigger to simulate doctor delay & reserve shadow slots
 		api.POST("/admin/doctor-delay", h.TriggerDoctorDelay)
+
+		api.POST("/admin/rebook-cascade", h.RebookCascade)
 	}
 
 	// Start listening for incoming HTTP & WebSocket requests
