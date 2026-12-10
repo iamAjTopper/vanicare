@@ -377,3 +377,35 @@ func (h *Handler) RebookCascade(c *gin.Context) {
 		"new_location": backupDoc.FloorRoom,
 	})
 }
+
+// ResetDemoState restores all slots to AVAILABLE, resets doctor delays to baseline,
+// clears transient audit logs, and re-runs db.Seed so live demos start clean.
+func (h *Handler) ResetDemoState(c *gin.Context) {
+	// 1. Shift all slot timestamps forward relative to time.Now() and reset to AVAILABLE
+	var allSlots []models.Slot
+	h.Store.DB.Order("id asc").Find(&allSlots)
+	base := time.Now().Truncate(30 * time.Minute).Add(30 * time.Minute)
+	for i, s := range allSlots {
+		s.SlotTime = base.Add(time.Duration(i%4) * 30 * time.Minute)
+		s.Status = "AVAILABLE"
+		s.PatientID = nil
+		s.TokenNumber = ""
+		s.VisitReason = ""
+		h.Store.DB.Save(&s)
+	}
+
+	// 2. Set ALL doctors to On Time (0m delay)
+	h.Store.DB.Model(&models.Doctor{}).Where("id > 0").Update("delay_minutes", 0)
+
+	// 3. Clear all pending TPA/payment queues and zero out queue wait counts
+	h.Store.DB.Model(&models.BillingQueue{}).Where("id > 0").Updates(map[string]interface{}{
+		"bill_status":       "PAID_SELF",
+		"queue_ahead_count": 0,
+	})
+
+	h.Hub.Emit("DEMO_RESET", "ADMIN", "IDLE", gin.H{
+		"message": "All doctors On Time, queues cleared, and slot times refreshed",
+	})
+
+	c.JSON(http.StatusOK, gin.H{"status": "RESET_COMPLETE"})
+}

@@ -337,6 +337,18 @@ export function useVaniCare() {
     [fetchSnapshot]
   );
 
+  const resetDemoState = useCallback(async () => {
+    await fetch(`${API_BASE}/api/admin/reset-demo`, { method: "POST" });
+    setMessages([]);
+    setReceipts([]);
+    setCallerProfile(null);
+    setWhisperAlert(null);
+    setTriageDisposition(null);
+    setCallSummary(null);
+    setJourneyStage("IDLE");
+    await fetchSnapshot();
+  }, [fetchSnapshot]);
+
   return {
     callState,
     isMuted,
@@ -361,5 +373,6 @@ export function useVaniCare() {
     sendText,
     updateDoctorDelay,
     rebookCascadeSlot,
+    resetDemoState,
   };
 }

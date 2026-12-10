@@ -3,7 +3,7 @@ import {
   Phone, PhoneOff, Mic, MicOff, Send, AlertTriangle, CheckCircle2,
   Clock, Activity, ShieldAlert, Stethoscope, FileText, Sparkles,
   Volume2, CalendarClock, ShieldCheck, UserCheck, Users, ArrowRightLeft,
-  Siren, ClipboardCheck, Globe, X
+  Siren, ClipboardCheck, Globe, X, RotateCcw
 } from "lucide-react";
 import { useVaniCare } from "./hooks/useVaniCare";
 
@@ -107,7 +107,7 @@ export default function App() {
     messages, receipts, callerProfile, wsConnected, journeyStage,
     events, whisperAlert, setWhisperAlert, triageDisposition, setTriageDisposition,
     callSummary, setCallSummary, snapshot, startCall, endCall, sendText,
-    updateDoctorDelay, rebookCascadeSlot,
+    updateDoctorDelay, rebookCascadeSlot, resetDemoState,
   } = useVaniCare();
 
   const [viewMode, setViewMode] = useState(getInitialViewFromPath);
@@ -221,6 +221,13 @@ export default function App() {
             <span className={`w-2 h-2 rounded-full ${wsConnected ? "bg-emerald-400 animate-pulse" : "bg-rose-400"}`} />
             {wsConnected ? "WS Live" : "Offline"}
           </span>
+          <button
+            onClick={resetDemoState}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer"
+            title="Reset all slots, delays, and alerts before live demo"
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-teal-400" /> Reset Demo
+          </button>
         </div>
       </header>
 

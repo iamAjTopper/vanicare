@@ -1,26 +1,22 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: vanicare_postgres
-    restart: unless-stopped
+    container_name: vanicare-postgres
     environment:
       POSTGRES_USER: vanicare
       POSTGRES_PASSWORD: vanicare_pass
       POSTGRES_DB: vanicare_db
     ports:
       - "5432:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U vanicare -d vanicare_db"]
       interval: 5s
-      timeout: 3s
+      timeout: 5s
       retries: 5
 
   redis:
     image: redis:7-alpine
-    container_name: vanicare_redis
-    restart: unless-stopped
+    container_name: vanicare-redis
     ports:
       - "6379:6379"
     healthcheck:
@@ -29,5 +25,31 @@ services:
       timeout: 3s
       retries: 5
 
-volumes:
-  pgdata:
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: vanicare-api
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: host=postgres user=vanicare password=vanicare_pass dbname=vanicare_db port=5432 sslmode=disable
+      REDIS_ADDR: redis:6379
+      PORT: 8080
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: vanicare-frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - api

@@ -94,6 +94,8 @@ func main() {
 		api.POST("/admin/doctor-delay", h.TriggerDoctorDelay)
 
 		api.POST("/admin/rebook-cascade", h.RebookCascade)
+
+		api.POST("/admin/reset-demo", h.ResetDemoState)
 	}
 
 	// Start listening for incoming HTTP & WebSocket requests

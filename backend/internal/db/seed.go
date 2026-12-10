@@ -48,6 +48,9 @@ func Seed(database *gorm.DB) {
 	// -------------------------------------------------------------------------
 	// 3. APPOINTMENT SLOTS (Ensure every doctor has upcoming AVAILABLE & SHADOW slots)
 	// -------------------------------------------------------------------------
+
+	// Clean up expired unbooked slots from previous hours/days before counting
+	database.Where("slot_time < ? AND status = ?", time.Now(), "AVAILABLE").Delete(&models.Slot{})
 	base := time.Now().Truncate(time.Hour).Add(2 * time.Hour)
 	for _, doc := range doctors {
 		var availCount int64
