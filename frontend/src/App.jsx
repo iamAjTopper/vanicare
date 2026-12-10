@@ -3,7 +3,7 @@ import {
   Phone, PhoneOff, Mic, MicOff, Send, AlertTriangle, CheckCircle2,
   Clock, Activity, ShieldAlert, Stethoscope, FileText, Sparkles,
   Volume2, CalendarClock, ShieldCheck, UserCheck, Users, ArrowRightLeft,
-  Siren, ClipboardCheck, Globe, X, RotateCcw
+  Siren, ClipboardCheck, Globe, X, RotateCcw, Headset, Gauge, Tag, Eye, EyeOff
 } from "lucide-react";
 import { useVaniCare } from "./hooks/useVaniCare";
 
@@ -31,7 +31,59 @@ const LANG_BADGE = {
   KN: { label: "ಕನ್ನಡ (KN)", color: "bg-purple-500/15 text-purple-300 border-purple-500/40" },
 };
 
-// Feature 2: Real-Time Canvas Voice Waveform Visualizer
+// DPDP Data Minimization Helpers
+function maskName(name) {
+  if (!name) return "Unknown";
+  const parts = String(name).trim().split(/\s+/);
+  if (parts.length === 1) {
+    return parts[0].length > 1 ? `${parts[0][0]}****` : parts[0];
+  }
+  const firstInitial = `${parts[0][0]}.`;
+  const last = parts[parts.length - 1];
+  const maskedLast = last.length > 1 ? `${last[0]}${"*".repeat(Math.max(4, last.length - 1))}` : `${last}****`;
+  return `${firstInitial} ${maskedLast}`;
+}
+
+function maskPhone(phone) {
+  if (!phone) return "—";
+  return String(phone).replace(/(\d{2})\d{4}(\d{4})/, "$1****$2");
+}
+
+function maskPIIInText(text, reveal) {
+  if (reveal || !text) return String(text || "");
+  let out = String(text);
+  out = out.replace(/(?:\+91[-\s]?)?([6-9]\d)\d{4}(\d{4})\b/g, "$1****$2");
+  out = out.replace(/\b(\d{4})-\d{2}-\d{2}\b/g, "$1-**-**");
+  const knownNames = ["Ramesh Kumar", "Sneha Reddy", "Sneha Reddi", "Arjun Mehta", "Kavitha Nair", "Mohammed Irfan"];
+  knownNames.forEach((n) => {
+    out = out.replace(new RegExp(n, "gi"), maskName(n));
+  });
+  return out;
+}
+
+function maskPayloadObject(obj, reveal) {
+  if (reveal || obj === null || obj === undefined) return obj;
+  if (typeof obj === "string") return maskPIIInText(obj, false);
+  if (Array.isArray(obj)) return obj.map((item) => maskPayloadObject(item, false));
+  if (typeof obj === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      const lk = k.toLowerCase();
+      if (lk === "full_name" || lk === "fullname" || lk === "patient_name") {
+        out[k] = maskName(v);
+      } else if (lk === "phone") {
+        out[k] = maskPhone(v);
+      } else if (lk === "dob") {
+        out[k] = typeof v === "string" ? v.replace(/(\d{4})-\d{2}-\d{2}/, "$1-**-**") : "****-**-**";
+      } else {
+        out[k] = maskPayloadObject(v, false);
+      }
+    }
+    return out;
+  }
+  return obj;
+}
+
 function VoiceWaveform({ callState, micLevel }) {
   const canvasRef = useRef(null);
 
@@ -46,7 +98,7 @@ function VoiceWaveform({ callState, micLevel }) {
       const { width, height } = canvas;
       ctx.clearRect(0, 0, width, height);
 
-      const bars = 32;
+      const bars = 28;
       const barWidth = width / bars - 3;
       const isSpeaking = callState === "SPEAKING";
       const isListening = callState === "LISTENING";
@@ -87,7 +139,7 @@ function VoiceWaveform({ callState, micLevel }) {
   return (
     <canvas
       ref={canvasRef}
-      width={220}
+      width={180}
       height={36}
       className="flex-1 bg-slate-950 rounded-xl border border-slate-800 px-2"
     />
@@ -104,16 +156,19 @@ function getInitialViewFromPath() {
 export default function App() {
   const {
     callState, isMuted, setIsMuted, micLevel, detectedLang,
-    messages, receipts, callerProfile, wsConnected, journeyStage,
-    events, whisperAlert, setWhisperAlert, triageDisposition, setTriageDisposition,
-    callSummary, setCallSummary, snapshot, startCall, endCall, sendText,
-    updateDoctorDelay, rebookCascadeSlot, resetDemoState,
+    messages, receipts, callerProfile, requestClass, lastLatencyMs,
+    p50LatencyMs, lastToolMs, sessionStats, wsConnected, journeyStage,
+    visitedStages, events, whisperAlert, setWhisperAlert, triageDisposition,
+    setTriageDisposition, callSummary, setCallSummary, snapshot, startCall,
+    endCall, sendText, requestHumanHandoff, updateDoctorDelay, rebookCascadeSlot,
+    resetDemoState,
   } = useVaniCare();
 
   const [viewMode, setViewMode] = useState(getInitialViewFromPath);
   const [inputText, setInputText] = useState("");
   const [handoffModalOpen, setHandoffModalOpen] = useState(false);
   const [rebookToast, setRebookToast] = useState(null);
+  const [revealPII, setRevealPII] = useState(false);
   const chatEndRef = useRef(null);
 
   useEffect(() => {
@@ -134,20 +189,21 @@ export default function App() {
   };
 
   const handleCascadeRebook = async (slotId) => {
+    setRebookToast("Rebooking patient to shadow slot & dispatching SMS...");
     const res = await rebookCascadeSlot(slotId);
-    if (res) {
-      setRebookToast(`Rebooked ${res.patient_name} (${res.token_number}) → ${res.to_doctor} & SMS Sent`);
-      setTimeout(() => setRebookToast(null), 5000);
+    if (res?.error) {
+      setRebookToast(`⚠️ Rebook failed: ${res.error}`);
+    } else if (res) {
+      const displayPt = revealPII ? res.patient_name : maskName(res.patient_name);
+      setRebookToast(`✅ Rebooked ${displayPt} (${res.token_number}) → ${res.to_doctor} & SMS Sent`);
     }
+    setTimeout(() => setRebookToast(null), 5000);
   };
 
-  const activeStageIndex = JOURNEY_STAGES.indexOf(journeyStage);
-
-  // Lookup maps for doctors and patients
   const doctorMap = {};
   const delayedDoctorIds = new Set();
   (snapshot?.doctors || []).forEach((d) => {
-    const id = d.ID ?? d.id;
+    const id = Number(d.ID ?? d.id);
     doctorMap[id] = d.Name ?? d.name ?? "Doctor";
     if ((d.DelayMinutes ?? d.delay_minutes ?? 0) >= 30) {
       delayedDoctorIds.add(id);
@@ -156,17 +212,27 @@ export default function App() {
 
   const patientMap = {};
   (snapshot?.patients || []).forEach((p) => {
-    patientMap[p.ID ?? p.id] = p.FullName ?? p.full_name ?? "Patient";
+    const pid = Number(p.ID ?? p.id);
+    if (pid) patientMap[pid] = p.FullName ?? p.full_name ?? `Patient #${pid}`;
   });
 
-  // Feature 3: Find booked patients currently stuck behind a doctor >= 30 mins late
   const impactedBookings = (snapshot?.slots || []).filter((s) => {
     const status = s.Status ?? s.status;
-    const docId = s.DoctorID ?? s.doctor_id;
+    const docId = Number(s.DoctorID ?? s.doctor_id);
     return status === "BOOKED" && delayedDoctorIds.has(docId);
   });
 
   const langMeta = LANG_BADGE[detectedLang] || LANG_BADGE.EN;
+  const isCriticalBanner = (whisperAlert?.urgency || whisperAlert?.triage_card?.severity || "CRITICAL") === "CRITICAL";
+  const avgHandleSec =
+    sessionStats.durationsSec.length > 0
+      ? Math.round(sessionStats.durationsSec.reduce((a, b) => a + b, 0) / sessionStats.durationsSec.length)
+      : null;
+
+  const rawVerifiedName = callerProfile?.patient?.full_name || callerProfile?.patient?.FullName || "Unverified Caller";
+  const rawVerifiedPhone = callerProfile?.patient?.phone || callerProfile?.patient?.Phone || "";
+  const rawVerifiedDOB = callerProfile?.patient?.dob || callerProfile?.patient?.DOB || "";
+  const shouldMaskCallerCard = viewMode === "SPLIT" && !revealPII;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
@@ -206,8 +272,20 @@ export default function App() {
           ))}
         </div>
 
-        {/* LIVE LANGUAGE & TELEMETRY STATUS */}
-        <div className="flex items-center gap-2.5">
+        {/* LIVE LANGUAGE, PII PRIVACY TOGGLE, TELEMETRY & DEMO RESET */}
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setRevealPII((r) => !r)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border transition cursor-pointer ${
+              revealPII
+                ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                : "bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700"
+            }`}
+            title="DPDP Data Minimization: Toggle plain-text PII visibility"
+          >
+            {revealPII ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5 text-teal-400" />}
+            {revealPII ? "Mask PII" : "Reveal PII"}
+          </button>
           <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${langMeta.color}`}>
             <Globe className="w-3.5 h-3.5" /> {langMeta.label}
           </span>
@@ -222,9 +300,12 @@ export default function App() {
             {wsConnected ? "WS Live" : "Offline"}
           </span>
           <button
-            onClick={resetDemoState}
+            onClick={() => {
+              setRevealPII(false);
+              resetDemoState();
+            }}
             className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer"
-            title="Reset all slots, delays, and alerts before live demo"
+            title="Zero all counters, chips, slots, delays, and alerts before live demo"
           >
             <RotateCcw className="w-3.5 h-3.5 text-teal-400" /> Reset Demo
           </button>
@@ -238,93 +319,174 @@ export default function App() {
         </div>
       )}
 
-      {/* RED-FLAG 3-SECOND WHISPER BRIEF GLOBAL BANNER */}
+      {/* STAFF WARM-HANDOFF BANNER (DPDP-MASKED BY DEFAULT) */}
       {whisperAlert && (
-        <div className="bg-rose-950 border-b-2 border-rose-500 px-6 py-3.5 flex items-center justify-between gap-4 shadow-lg shadow-rose-950/60">
+        <div
+          className={`${
+            isCriticalBanner
+              ? "bg-rose-950 border-b-2 border-rose-500 shadow-rose-950/60"
+              : "bg-amber-950 border-b-2 border-amber-500 shadow-amber-950/60"
+          } px-6 py-3.5 flex items-center justify-between gap-4 shadow-lg`}
+        >
           <div className="flex items-center gap-3">
-            <div className="p-2 rounded-xl bg-rose-500/20 border border-rose-400 text-rose-300 animate-bounce">
-              <ShieldAlert className="w-6 h-6" />
+            <div
+              className={`p-2 rounded-xl border ${
+                isCriticalBanner
+                  ? "bg-rose-500/20 border-rose-400 text-rose-300 animate-bounce"
+                  : "bg-amber-500/20 border-amber-400 text-amber-300"
+              }`}
+            >
+              {isCriticalBanner ? <ShieldAlert className="w-6 h-6" /> : <Headset className="w-6 h-6" />}
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-xs font-extrabold uppercase tracking-wider px-2 py-0.5 rounded bg-rose-500 text-white">
-                  3-Second Whisper Brief • CRITICAL HANDOFF
+                <span
+                  className={`text-xs font-extrabold uppercase tracking-wider px-2 py-0.5 rounded text-white ${
+                    isCriticalBanner ? "bg-rose-500" : "bg-amber-600"
+                  }`}
+                >
+                  {isCriticalBanner
+                    ? "3-Second Whisper Brief • CRITICAL RED-FLAG"
+                    : "Warm Staff Handoff • HUMAN TRANSFER (NORMAL)"}
                 </span>
-                <span className="text-xs text-rose-200 font-mono">Autonomous Booking Frozen</span>
+                <span className="text-xs text-slate-200 font-mono">
+                  {revealPII ? "PII Revealed" : "DPDP PII Masked"}
+                </span>
               </div>
-              <p className="text-sm font-semibold text-white mt-1">{whisperAlert.whisper_brief}</p>
+              <p className="text-sm font-semibold text-white mt-1">
+                {maskPIIInText(whisperAlert.whisper_brief, revealPII)}
+              </p>
             </div>
           </div>
-          <button
-            onClick={() => setHandoffModalOpen(true)}
-            className="px-4 py-2 rounded-lg bg-white text-rose-950 font-bold text-xs hover:bg-rose-100 transition shrink-0 cursor-pointer"
-          >
-            Open Triage Handoff Sheet
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => setRevealPII((r) => !r)}
+              className="px-3 py-2 rounded-lg bg-slate-900/80 text-slate-200 border border-slate-700 font-semibold text-xs hover:bg-slate-800 transition cursor-pointer"
+            >
+              {revealPII ? "Mask PII" : "Reveal PII"}
+            </button>
+            <button
+              onClick={() => setHandoffModalOpen(true)}
+              className="px-4 py-2 rounded-lg bg-white text-slate-950 font-bold text-xs hover:bg-slate-200 transition cursor-pointer"
+            >
+              {isCriticalBanner ? "Open Triage Handoff Sheet" : "Accept Staff Transfer"}
+            </button>
+          </div>
         </div>
       )}
 
-      {/* FEATURE 4A: INTERACTIVE NURSE WARM-HANDOFF TRIAGE MODAL */}
+      {/* WARM-HANDOFF MODAL */}
       {handoffModalOpen && whisperAlert && (
         <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-slate-900 border-2 border-rose-500 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
+          <div
+            className={`bg-slate-900 border-2 ${
+              isCriticalBanner ? "border-rose-500" : "border-amber-500"
+            } rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl`}
+          >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2.5 text-rose-400 font-bold">
-                <Siren className="w-5 h-5 animate-pulse" /> Emergency Nurse Warm-Handoff Sheet
+              <div
+                className={`flex items-center gap-2.5 font-bold ${
+                  isCriticalBanner ? "text-rose-400" : "text-amber-400"
+                }`}
+              >
+                {isCriticalBanner ? <Siren className="w-5 h-5 animate-pulse" /> : <Headset className="w-5 h-5" />}
+                {isCriticalBanner ? "Emergency Nurse Warm-Handoff Sheet" : "Reception Staff Warm-Handoff Sheet"}
               </div>
-              <button onClick={() => setHandoffModalOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setRevealPII((r) => !r)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-teal-300 border border-slate-700 cursor-pointer"
+                >
+                  {revealPII ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  {revealPII ? "Mask" : "Reveal"}
+                </button>
+                <button onClick={() => setHandoffModalOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
-            <div className="bg-rose-950/50 border border-rose-500/40 rounded-xl p-3.5 text-xs space-y-1.5">
-              <div className="text-rose-300 font-bold uppercase">AI Clinical Whisper Brief</div>
-              <p className="text-white text-sm">{whisperAlert.whisper_brief}</p>
+            <div
+              className={`${
+                isCriticalBanner ? "bg-rose-950/50 border-rose-500/40" : "bg-amber-950/40 border-amber-500/40"
+              } border rounded-xl p-3.5 text-xs space-y-1.5`}
+            >
+              <div className={`font-bold uppercase ${isCriticalBanner ? "text-rose-300" : "text-amber-300"}`}>
+                AI Handoff Summary & Extracted Context
+              </div>
+              <p className="text-white text-sm">{maskPIIInText(whisperAlert.whisper_brief, revealPII)}</p>
             </div>
 
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
                 <span className="text-slate-400 block">Caller Identity</span>
                 <span className="font-bold text-white">
-                  {callerProfile?.patient?.full_name || callerProfile?.patient?.FullName || "Unverified Emergency Caller"}
+                  {callerProfile?.patient ? (revealPII ? rawVerifiedName : maskName(rawVerifiedName)) : "Unverified Caller"}
                 </span>
               </div>
               <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
-                <span className="text-slate-400 block">Guardrail Status</span>
-                <span className="font-bold text-amber-300">OPD Booking Locked</span>
+                <span className="text-slate-400 block">Urgency & Class</span>
+                <span className={`font-bold ${isCriticalBanner ? "text-rose-300" : "text-amber-300"}`}>
+                  {whisperAlert.urgency || whisperAlert.triage_card?.severity || "CRITICAL"} • {requestClass.category}
+                </span>
               </div>
             </div>
 
             <div className="space-y-2 pt-2">
-              <div className="text-xs font-bold text-slate-400 uppercase">Select Immediate Nurse Dispatch Action</div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  onClick={() => {
-                    setTriageDisposition("Assigned Cardiac ER Bay 1 • Crash Cart Alerted");
-                    setWhisperAlert(null);
-                    setHandoffModalOpen(false);
-                  }}
-                  className="p-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs cursor-pointer"
-                >
-                  Assign Cardiac ER Bay 1
-                </button>
-                <button
-                  onClick={() => {
-                    setTriageDisposition("Dispatched 108 Ambulance • Live Voice Bridge Active");
-                    setWhisperAlert(null);
-                    setHandoffModalOpen(false);
-                  }}
-                  className="p-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs cursor-pointer"
-                >
-                  Dispatch Ambulance (+91-80-4000)
-                </button>
-              </div>
+              <div className="text-xs font-bold text-slate-400 uppercase">Select Staff Resolution Action</div>
+              {isCriticalBanner ? (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    onClick={() => {
+                      setTriageDisposition("Assigned Cardiac ER Bay 1 • Crash Cart Alerted");
+                      setWhisperAlert(null);
+                      setHandoffModalOpen(false);
+                    }}
+                    className="p-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs cursor-pointer"
+                  >
+                    Assign Cardiac ER Bay 1
+                  </button>
+                  <button
+                    onClick={() => {
+                      setTriageDisposition("Dispatched 108 Ambulance • Live Voice Bridge Active");
+                      setWhisperAlert(null);
+                      setHandoffModalOpen(false);
+                    }}
+                    className="p-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs cursor-pointer"
+                  >
+                    Dispatch Ambulance (+91-80-4000)
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    onClick={() => {
+                      setTriageDisposition("Connected Caller to Senior Front-Desk Coordinator");
+                      setWhisperAlert(null);
+                      setHandoffModalOpen(false);
+                    }}
+                    className="p-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-bold text-xs cursor-pointer"
+                  >
+                    Pick Up Call at Reception Desk
+                  </button>
+                  <button
+                    onClick={() => {
+                      setTriageDisposition("Routed Caller to Cashless TPA Insurance Desk");
+                      setWhisperAlert(null);
+                      setHandoffModalOpen(false);
+                    }}
+                    className="p-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs border border-slate-700 cursor-pointer"
+                  >
+                    Route to TPA / Billing Desk
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* FEATURE 4B: POST-CALL DISPOSITION & COMPLIANCE AUDIT SUMMARY MODAL */}
+      {/* POST-CALL DISPOSITION & COMPLIANCE AUDIT SUMMARY MODAL */}
       {callSummary && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-40 flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-teal-500/50 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
@@ -339,7 +501,9 @@ export default function App() {
             <div className="grid grid-cols-2 gap-2.5 text-xs">
               <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
                 <span className="text-slate-400 block">Caller</span>
-                <span className="font-bold text-white">{callSummary.patientName}</span>
+                <span className="font-bold text-white">
+                  {revealPII ? callSummary.patientName : maskName(callSummary.patientName)}
+                </span>
               </div>
               <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
                 <span className="text-slate-400 block">Call Duration</span>
@@ -403,8 +567,45 @@ export default function App() {
               </span>
             </div>
 
-            {/* FEATURE 2: CALL CONTROLS + LIVE CANVAS WAVEFORM */}
-            <div className="flex items-center gap-2.5 my-3">
+            {/* LIVE REQUEST CLASSIFICATION + LABELED LATENCY BREAKDOWN CHIP */}
+            <div className="flex items-center justify-between gap-2 mt-2.5 text-[11px]">
+              <div
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-bold ${
+                  requestClass.urgency === "CRITICAL" || requestClass.category === "URGENT"
+                    ? "bg-rose-950/80 border-rose-500 text-rose-200 animate-pulse"
+                    : requestClass.category === "LOGISTICAL"
+                    ? "bg-sky-950/60 border-sky-500/40 text-sky-300"
+                    : "bg-slate-950 border-slate-800 text-slate-300"
+                }`}
+              >
+                <Tag className="w-3 h-3" />
+                <span>{requestClass.category}</span>
+                <span className="opacity-50">•</span>
+                <span className="font-mono text-[10px]">{requestClass.intent}</span>
+                <span className="opacity-50">•</span>
+                <span>{requestClass.urgency}</span>
+              </div>
+
+              <div
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 shrink-0"
+                title="Measured client latency (speech end to first audio) vs Go/Postgres tool execution time"
+              >
+                <Gauge className="w-3 h-3 text-teal-400" />
+                <span className="text-[10px] text-slate-400">1st audio:</span>
+                <span className="font-mono font-bold text-teal-300">
+                  {lastLatencyMs !== null ? `${lastLatencyMs}ms` : "—"}
+                </span>
+                {p50LatencyMs !== null && (
+                  <span className="font-mono text-[10px] text-slate-400">• p50: {p50LatencyMs}ms</span>
+                )}
+                {lastToolMs !== null && (
+                  <span className="font-mono text-[10px] text-emerald-400">• DB: {lastToolMs}ms</span>
+                )}
+              </div>
+            </div>
+
+            {/* CALL CONTROLS + LIVE CANVAS WAVEFORM */}
+            <div className="flex items-center gap-2 my-2.5">
               {callState === "IDLE" ? (
                 <button
                   onClick={startCall}
@@ -416,13 +617,13 @@ export default function App() {
                 <>
                   <button
                     onClick={endCall}
-                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs transition cursor-pointer shrink-0"
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs transition cursor-pointer shrink-0"
                   >
                     <PhoneOff className="w-4 h-4" /> End
                   </button>
                   <button
                     onClick={() => setIsMuted(!isMuted)}
-                    className={`flex items-center gap-1 px-3 py-2 rounded-xl font-semibold text-xs border transition cursor-pointer shrink-0 ${
+                    className={`flex items-center gap-1 px-2.5 py-2 rounded-xl font-semibold text-xs border transition cursor-pointer shrink-0 ${
                       isMuted
                         ? "bg-amber-500/20 border-amber-400 text-amber-300"
                         : "bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700"
@@ -437,47 +638,58 @@ export default function App() {
               <VoiceWaveform callState={callState} micLevel={micLevel} />
             </div>
 
-            {/* FEATURE 1: DYNAMIC CALLER IDENTITY & PG_TRGM CONFIDENCE CARD */}
+            {/* CALLER IDENTITY CARD (DPDP-MASKED IN SPLIT VIEW UNLESS REVEALED) */}
             {callerProfile && (
               <div
-                className={`mb-3 p-3 rounded-xl border text-xs ${
+                className={`mb-2.5 p-3 rounded-xl border text-xs ${
                   callerProfile.status === "DUPLICATE"
                     ? "bg-amber-950/50 border-amber-500/50"
                     : "bg-teal-950/40 border-teal-500/40"
                 }`}
               >
                 {callerProfile.status === "VERIFIED" ? (
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <UserCheck className="w-4 h-4 text-teal-400" />
-                      <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <UserCheck className="w-4 h-4 text-teal-400 shrink-0" />
+                      <div className="truncate">
                         <span className="font-bold text-white">
-                          {callerProfile.patient?.full_name || callerProfile.patient?.FullName}
+                          {shouldMaskCallerCard ? maskName(rawVerifiedName) : rawVerifiedName}
                         </span>
                         <span className="text-slate-400 ml-2">
-                          DOB: {callerProfile.patient?.dob || callerProfile.patient?.DOB}
+                          • {shouldMaskCallerCard ? maskPhone(rawVerifiedPhone) : rawVerifiedPhone} • DOB:{" "}
+                          {shouldMaskCallerCard
+                            ? rawVerifiedDOB.replace(/(\d{4})-\d{2}-\d{2}/, "$1-**-**")
+                            : rawVerifiedDOB}
                         </span>
                       </div>
                     </div>
-                    <span className="px-2 py-0.5 rounded bg-teal-500/20 text-teal-300 font-mono text-[11px] font-bold">
-                      {callerProfile.confidence}% pg_trgm Match
+                    <span className="px-2 py-0.5 rounded bg-teal-500/20 text-teal-300 font-mono text-[11px] font-bold shrink-0">
+                      {callerProfile.confidence}% pg_trgm
                     </span>
                   </div>
                 ) : (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-amber-300 font-bold">
                       <span className="flex items-center gap-1.5">
-                        <Users className="w-4 h-4" /> Fuzzy Name Collision ({callerProfile.confidence}% Trigram Similarity)
+                        <Users className="w-4 h-4" /> Fuzzy Name Collision ({callerProfile.confidence}% Trigram)
                       </span>
-                      <span className="text-[10px] uppercase">Awaiting DOB Confirmation</span>
+                      <span className="text-[10px] uppercase">Awaiting DOB</span>
                     </div>
                     <div className="grid grid-cols-2 gap-2 pt-1">
-                      {(callerProfile.candidates || []).map((c, idx) => (
-                        <div key={idx} className="p-2 rounded bg-slate-950/90 border border-amber-500/30">
-                          <div className="font-bold text-white">{c.full_name || c.FullName}</div>
-                          <div className="text-slate-400 text-[10px]">DOB: {c.dob || c.DOB}</div>
-                        </div>
-                      ))}
+                      {(callerProfile.candidates || []).map((c, idx) => {
+                        const cName = c.full_name || c.FullName;
+                        const cDob = String(c.dob || c.DOB || "");
+                        return (
+                          <div key={idx} className="p-2 rounded bg-slate-950/90 border border-amber-500/30">
+                            <div className="font-bold text-white">
+                              {shouldMaskCallerCard ? maskName(cName) : cName}
+                            </div>
+                            <div className="text-slate-400 text-[10px]">
+                              DOB: {shouldMaskCallerCard ? cDob.replace(/(\d{4})-\d{2}-\d{2}/, "$1-**-**") : cDob}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -485,7 +697,7 @@ export default function App() {
             )}
 
             {/* ONE-CLICK DEMO SCENARIO CHIPS */}
-            <div className="flex flex-wrap gap-1.5 mb-3">
+            <div className="flex flex-wrap gap-1.5 mb-2.5">
               {DEMO_PROMPTS.map((item) => (
                 <button
                   key={item.label}
@@ -504,7 +716,7 @@ export default function App() {
                 <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 px-6">
                   <Sparkles className="w-8 h-8 mb-2 text-teal-500/60" />
                   <p className="text-sm font-medium text-slate-400">Ready for Multilingual Voice & Text Calls</p>
-                  <p className="text-xs mt-1">Click Start Voice Call to test English, Hindi, or Kannada reception.</p>
+                  <p className="text-xs mt-1">Click Start Voice Call or use Human anytime.</p>
                 </div>
               )}
 
@@ -532,7 +744,6 @@ export default function App() {
                 )
               )}
 
-              {/* CROSS-CHANNEL SMS / WHATSAPP RECEIPT CARDS */}
               {receipts.map((r) => (
                 <div
                   key={r.id}
@@ -540,7 +751,8 @@ export default function App() {
                 >
                   <div className="flex items-center justify-between text-emerald-300 font-bold">
                     <span className="flex items-center gap-1.5">
-                      <CheckCircle2 className="w-4 h-4" /> SMS / WhatsApp Appointment Receipt
+                      <CheckCircle2 className="w-4 h-4" />{" "}
+                      {r.cascade_rebooked ? "Updated SMS Receipt (Cascade Rebooked)" : "SMS / WhatsApp Appointment Receipt"}
                     </span>
                     <span className="px-2 py-0.5 rounded bg-emerald-500/20 font-mono">{r.token_number}</span>
                   </div>
@@ -559,21 +771,29 @@ export default function App() {
               <div ref={chatEndRef} />
             </div>
 
-            {/* TEXT FALLBACK BAR */}
+            {/* TEXT BAR + ALWAYS-AVAILABLE "HUMAN" HANDOFF BUTTON */}
             <form onSubmit={handleSend} className="mt-3 flex gap-2">
               <input
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
                 disabled={callState === "IDLE"}
                 placeholder={callState === "IDLE" ? "Start call to speak or type..." : "Type a message to VaniCare..."}
-                className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-teal-500"
+                className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-teal-500 min-w-0"
               />
               <button
                 type="submit"
                 disabled={callState === "IDLE"}
-                className="px-4 py-2.5 rounded-xl bg-teal-500 hover:bg-teal-400 disabled:opacity-40 text-slate-950 font-bold text-sm flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-2.5 rounded-xl bg-teal-500 hover:bg-teal-400 disabled:opacity-40 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer shrink-0"
               >
-                <Send className="w-4 h-4" /> Send
+                <Send className="w-3.5 h-3.5" /> Send
+              </button>
+              <button
+                type="button"
+                onClick={requestHumanHandoff}
+                title="Escalate to human reception staff with summary & extracted caller context"
+                className="px-3 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/50 font-bold text-xs flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <Headset className="w-3.5 h-3.5" /> Human
               </button>
             </form>
           </section>
@@ -584,13 +804,56 @@ export default function App() {
           <section
             className={`${
               viewMode === "SPLIT" ? "lg:col-span-7" : "lg:col-span-12"
-            } flex flex-col gap-4 h-[calc(100vh-105px)] overflow-y-auto pr-1`}
+            } flex flex-col gap-3.5 h-[calc(100vh-105px)] overflow-y-auto pr-1`}
           >
+            {/* LIVE SESSION KPI COUNTERS */}
+            <div className="grid grid-cols-4 gap-2.5">
+              {[
+                { label: "Session Calls", value: sessionStats.calls, accent: "text-white" },
+                { label: "Bookings Confirmed", value: sessionStats.bookings, accent: "text-teal-300" },
+                { label: "Staff Handoffs", value: sessionStats.escalations, accent: "text-amber-300" },
+                { label: "Avg Handle Time", value: avgHandleSec !== null ? `${avgHandleSec}s` : "—", accent: "text-sky-300" },
+              ].map((kpi) => (
+                <div key={kpi.label} className="bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-slate-400">{kpi.label}</span>
+                  <span className={`text-sm font-extrabold font-mono ${kpi.accent}`}>{kpi.value}</span>
+                </div>
+              ))}
+            </div>
+
+            {/* DPDP-MASKED EXTRACTED CALLER RECORD IN NURSE CONSOLE */}
+            {callerProfile?.status === "VERIFIED" && (
+              <div className="bg-teal-950/35 border border-teal-500/40 rounded-xl px-4 py-2.5 flex items-center justify-between text-xs">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <UserCheck className="w-4 h-4 text-teal-400 shrink-0" />
+                  <span className="font-bold text-teal-200 shrink-0">Extracted Patient:</span>
+                  <span className="text-white font-semibold truncate">
+                    {revealPII ? rawVerifiedName : maskName(rawVerifiedName)}
+                  </span>
+                  <span className="text-slate-400 truncate">
+                    ({revealPII ? rawVerifiedPhone : maskPhone(rawVerifiedPhone)} • DOB:{" "}
+                    {revealPII ? rawVerifiedDOB : rawVerifiedDOB.replace(/(\d{4})-\d{2}-\d{2}/, "$1-**-**")})
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => setRevealPII((r) => !r)}
+                    className="px-2 py-0.5 rounded bg-slate-900 text-slate-300 hover:text-white border border-slate-700 text-[10px] font-semibold cursor-pointer"
+                  >
+                    {revealPII ? "Mask" : "Reveal"}
+                  </button>
+                  <span className="px-2 py-0.5 rounded bg-teal-500/20 text-teal-300 font-mono text-[11px] font-bold">
+                    {callerProfile.confidence}% Match
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* TRIAGE DISPOSITION CONFIRMATION BAR */}
             {triageDisposition && (
               <div className="bg-emerald-950/70 border border-emerald-500/50 rounded-xl px-4 py-2.5 flex items-center justify-between text-xs text-emerald-200">
                 <span className="font-bold flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-emerald-400" /> Nurse Action Logged: {triageDisposition}
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" /> Staff Action Logged: {triageDisposition}
                 </span>
                 <button onClick={() => setTriageDisposition(null)} className="text-emerald-400 hover:text-white cursor-pointer">
                   Dismiss
@@ -598,7 +861,7 @@ export default function App() {
               </div>
             )}
 
-            {/* 6-STAGE PATIENT JOURNEY PROGRESS BAR */}
+            {/* 6-STAGE PATIENT JOURNEY PROGRESS BAR (KEEPS VISITED PATH LIT) */}
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
               <div className="flex items-center justify-between mb-2.5">
                 <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -607,20 +870,22 @@ export default function App() {
                 <span className="text-xs font-mono text-teal-400">{journeyStage}</span>
               </div>
               <div className="grid grid-cols-6 gap-2">
-                {JOURNEY_STAGES.map((stage, idx) => {
+                {JOURNEY_STAGES.map((stage) => {
                   const isActive = stage === journeyStage;
-                  const isPast = activeStageIndex > idx;
-                  const isEscalation = stage === "ESCALATION" && isActive;
+                  const wasVisited = visitedStages.includes(stage);
+                  const isEscalation = stage === "ESCALATION" && (isActive || wasVisited);
                   return (
                     <div
                       key={stage}
                       className={`px-2 py-2 rounded-lg text-center text-[10px] font-bold border transition ${
                         isEscalation
-                          ? "bg-rose-600 text-white border-rose-400 animate-pulse"
+                          ? isActive
+                            ? "bg-rose-600 text-white border-rose-400 animate-pulse"
+                            : "bg-rose-950/80 text-rose-200 border-rose-500/60"
                           : isActive
-                          ? "bg-teal-500/20 text-teal-300 border-teal-400"
-                          : isPast
-                          ? "bg-slate-800 text-slate-300 border-slate-700"
+                          ? "bg-teal-500/25 text-teal-200 border-teal-400"
+                          : wasVisited
+                          ? "bg-emerald-950/70 text-emerald-300 border-emerald-500/50"
                           : "bg-slate-950 text-slate-600 border-slate-800/80"
                       }`}
                     >
@@ -631,7 +896,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* FEATURE 3: CLOSED-LOOP DELAY CASCADE ACTION DRAWER */}
+            {/* CLOSED-LOOP DELAY CASCADE ACTION DRAWER */}
             {impactedBookings.length > 0 && (
               <div className="bg-amber-950/40 border border-amber-500/50 rounded-2xl p-3.5 space-y-2">
                 <div className="flex items-center justify-between text-xs">
@@ -643,9 +908,10 @@ export default function App() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                   {impactedBookings.map((slot) => {
                     const sId = slot.ID ?? slot.id;
-                    const pId = slot.PatientID ?? slot.patient_id;
-                    const docId = slot.DoctorID ?? slot.doctor_id;
+                    const pId = Number(slot.PatientID ?? slot.patient_id);
+                    const docId = Number(slot.DoctorID ?? slot.doctor_id);
                     const token = slot.TokenNumber ?? slot.token_number ?? "OPD";
+                    const rawPtName = patientMap[pId] || `Patient #${pId}`;
                     return (
                       <div
                         key={sId}
@@ -653,7 +919,8 @@ export default function App() {
                       >
                         <div>
                           <div className="font-bold text-white">
-                            {patientMap[pId] || `Patient #${pId}`} <span className="text-teal-300 font-mono">({token})</span>
+                            {revealPII ? rawPtName : maskName(rawPtName)}{" "}
+                            <span className="text-teal-300 font-mono">({token})</span>
                           </div>
                           <div className="text-[11px] text-slate-400">Delayed with {doctorMap[docId]}</div>
                         </div>
@@ -672,7 +939,6 @@ export default function App() {
 
             {/* DOCTOR DELAY CASCADE & LIVE OPD QUEUE GRID */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* DOCTOR STATUS & INTERACTIVE DELAY CONTROLS */}
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col">
                 <div className="flex items-center justify-between mb-3">
                   <h3 className="text-sm font-bold flex items-center gap-2">
@@ -727,7 +993,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* LIVE OPD QUEUE & TPA DESK */}
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col">
                 <h3 className="text-sm font-bold flex items-center gap-2 mb-3">
                   <FileText className="w-4 h-4 text-teal-400" /> Live OPD Queue & TPA Desk
@@ -780,7 +1045,7 @@ export default function App() {
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-40 overflow-y-auto">
                 {(snapshot?.slots || []).slice(0, 16).map((s, i) => {
                   const status = String(s.Status ?? s.status ?? "AVAILABLE");
-                  const docId = s.DoctorID ?? s.doctor_id;
+                  const docId = Number(s.DoctorID ?? s.doctor_id);
                   const token = s.TokenNumber ?? s.token_number;
                   const rawTime = s.SlotTime ?? s.slot_time;
                   const formattedTime = rawTime
@@ -809,14 +1074,16 @@ export default function App() {
               </div>
             </div>
 
-            {/* TELEMETRY & COMPLIANCE AUDIT TRAIL */}
+            {/* DPDP-MASKED TELEMETRY & COMPLIANCE AUDIT TRAIL */}
             <div className="grid grid-cols-1 md:grid-cols-12 gap-4 flex-1 min-h-[200px]">
               <div className="md:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col">
                 <div className="flex items-center justify-between mb-2.5">
                   <h3 className="text-sm font-bold flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 text-teal-400" /> Real-Time Tool & Guardrail Telemetry
                   </h3>
-                  <span className="text-xs text-slate-400">{events.length} live</span>
+                  <span className="text-xs text-slate-400">
+                    {revealPII ? "Unmasked" : "DPDP Masked"} • {events.length} live
+                  </span>
                 </div>
                 <div className="flex-1 bg-slate-950 rounded-xl border border-slate-800 p-3 overflow-y-auto space-y-2 font-mono text-xs max-h-48">
                   {events.length === 0 ? (
@@ -838,7 +1105,7 @@ export default function App() {
                           <span className="text-slate-500">{ev.ts}</span>
                         </div>
                         <pre className="whitespace-pre-wrap text-[10px] text-slate-300 overflow-x-auto">
-                          {JSON.stringify(ev.payload, null, 2)}
+                          {JSON.stringify(maskPayloadObject(ev.payload, revealPII), null, 2)}
                         </pre>
                       </div>
                     ))
@@ -859,7 +1126,7 @@ export default function App() {
                   ) : (
                     (snapshot?.audits || []).map((a, i) => {
                       const eventType = a.EventType ?? a.event_type ?? "AUDIT";
-                      const details = a.Details ?? a.details ?? "";
+                      const rawDetails = a.PayloadJSON ?? a.payload_json ?? a.Details ?? a.details ?? "";
                       const session = a.SessionID ?? a.session_id ?? "";
                       return (
                         <div key={a.ID ?? a.id ?? i} className="p-2 rounded-lg bg-slate-900 border border-slate-800">
@@ -867,7 +1134,9 @@ export default function App() {
                             <span>{eventType}</span>
                             <span className="font-mono text-[10px] text-slate-500">{session}</span>
                           </div>
-                          <p className="text-[11px] text-slate-400 mt-0.5 line-clamp-2">{details}</p>
+                          <p className="text-[11px] text-slate-400 mt-0.5 line-clamp-2">
+                            {maskPIIInText(rawDetails, revealPII)}
+                          </p>
                         </div>
                       );
                     })

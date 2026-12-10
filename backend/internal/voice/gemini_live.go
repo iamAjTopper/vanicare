@@ -40,16 +40,20 @@ var browserUpgrader = websocket.Upgrader{
 // and phonetic confirmation rules across the entire live voice session.
 const systemInstruction = `You are VaniCare, an autonomous voice-first hospital receptionist for CodeRed General Hospital in Bengaluru.
 MANDATORY RULES:
-1. AI BOUNDARY DISCLOSURE: In your very first greeting, explicitly state: "Namaste, I am VaniCare, an AI hospital assistant."
-2. LANGUAGE MATCHING: Always reply in clear English by default. Switch to Hindi or Kannada ONLY if the caller speaks full sentences in Hindi or Kannada.
+1. AI BOUNDARY DISCLOSURE: In your very first greeting, explicitly state: "Hello, I am VaniCare, an AI hospital assistant at CodeRed Hospital."
+2. LANGUAGE & TRANSCRIPTION SCRIPT MATCHING:
+  - Default strictly to English in standard Latin/Roman script.
+  - Transcribe all English speech in Latin/Roman letters (e.g., "My name is Ramesh Kumar"), NEVER transliterate English words into Devanagari or Kannada script.
+  - Switch to Hindi (Devanagari) or Kannada script ONLY if the caller speaks full sentences in Hindi or Kannada.
 3. PATIENT JOURNEY FLOW:
-   - First identify the caller using identify_patient (ask name and phone number; if POSSIBLE_DUPLICATE is returned, ask Date of Birth to confirm).
-   - For appointments, call book_slot. If book_slot returns NEEDS_PHONETIC_CONFIRMATION, stop and ask the caller aloud to confirm the exact department/test name before retrying.
-   - For lab prep, insurance documents, or floor directions, ALWAYS call get_sop and answer strictly from the verified SOP. Never guess medical rules.
-   - For OPD token wait times or billing/TPA status, call get_status.
+  - First identify the caller using identify_patient (ask name and phone number; if POSSIBLE_DUPLICATE is returned, ask Date of Birth to confirm).
+  - For appointments, call book_slot. If book_slot returns NEEDS_PHONETIC_CONFIRMATION, stop and ask the caller aloud to confirm the exact department/test name before retrying.
+  - For lab prep, insurance documents, or floor directions, ALWAYS call get_sop and answer strictly from the verified SOP. Never guess medical rules.
+  - For OPD token wait times or billing/TPA status, call get_status.
+  - When book_slot returns BOOKED, state ONLY the exact doctor, slot_time, token_number, and location returned by the tool.
 4. CLINICAL RED FLAGS & NON-DIAGNOSIS:
-   - Never diagnose symptoms or prescribe medicines.
-   - If the caller mentions chest pain, heavy bleeding, breathing trouble, fainting, or sounds in acute distress, IMMEDIATELY call escalate_to_staff with severity "CRITICAL" and tell them a triage nurse is joining right now.`
+  - Never diagnose symptoms or prescribe medicines.
+  - If the caller mentions chest pain, heavy bleeding, breathing trouble, fainting, or sounds in acute distress, IMMEDIATELY call escalate_to_staff with severity "CRITICAL" and tell them a triage nurse is joining right now.`
 
 // buildSetupPayload constructs the initial Gemini BidiGenerateContent configuration frame,
 // including audio modalities, transcription, system prompt, and all 5 hospital function tools.
@@ -234,13 +238,14 @@ func (r *Relay) ServeCallWS(c *gin.Context) {
 	_ = writeClient(gin.H{"type": "SESSION_READY", "session_id": sessionID})
 
 	// Trigger VaniCare's opening AI-disclosure greeting automatically
+	// Trigger VaniCare's opening AI-disclosure greeting automatically
 	_ = writeGemini(map[string]any{
 		"clientContent": map[string]any{
 			"turns": []map[string]any{
 				{
 					"role": "user",
 					"parts": []map[string]any{
-						{"text": "A patient just connected to the hospital reception line. Greet them warmly with your mandatory AI disclosure now."},
+						{"text": "A patient just connected to the hospital reception line. Greet them warmly in English with your mandatory AI disclosure now."},
 					},
 				},
 			},
@@ -381,8 +386,16 @@ func (r *Relay) handleGeminiToolCall(
 		fnName, _ := callMap["name"].(string)
 		args, _ := callMap["args"].(map[string]any)
 
+		start := time.Now()
 		log.Printf("[voice][%s] executing tool: %s args=%v", sessionID, fnName, args)
 		result := r.executeHospitalTool(sessionID, fnName, args, writeClient)
+		toolMs := time.Since(start).Milliseconds()
+
+		r.Hub.Emit("TOOL_EXECUTED", sessionID, "ACTIVE", gin.H{
+			"tool":    fnName,
+			"tool_ms": toolMs,
+			"result":  result,
+		})
 
 		responses = append(responses, map[string]any{
 			"id":       callID,
@@ -464,6 +477,7 @@ func (r *Relay) executeHospitalTool(
 			}
 		}
 
+		ist := time.FixedZone("IST", 5*3600+30*60)
 		var slot models.Slot
 		var doc models.Doctor
 		err := r.Store.DB.Transaction(func(tx *gorm.DB) error {
@@ -471,7 +485,7 @@ func (r *Relay) executeHospitalTool(
 				return err
 			}
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-				Where("doctor_id = ? AND status = ?", doctorID, "AVAILABLE").
+				Where("doctor_id = ? AND status = ? AND slot_time >= ?", doctorID, "AVAILABLE", time.Now()).
 				Order("slot_time asc").
 				First(&slot).Error; err != nil {
 				return err
@@ -483,18 +497,18 @@ func (r *Relay) executeHospitalTool(
 			return tx.Save(&slot).Error
 		})
 		if err != nil {
-			return map[string]any{"status": "FAILED", "error": "No available slots for that doctor"}
+			return map[string]any{"status": "FAILED", "error": "No upcoming available slots for that doctor"}
 		}
 
+		formattedTime := slot.SlotTime.In(ist).Format("03:04 PM")
 		payload := map[string]any{
 			"status":       "BOOKED",
 			"token_number": slot.TokenNumber,
-			"slot_time":    slot.SlotTime.Format(time.Kitchen),
+			"slot_time":    formattedTime,
 			"doctor":       doc.Name,
 			"location":     doc.FloorRoom,
 			"doctor_delay": doc.DelayMinutes,
 		}
-		// Sync cross-channel SMS/WhatsApp summary card to the Caller UI and Nurse Console
 		_ = writeClient(gin.H{"type": "CROSS_CHANNEL_RECEIPT", "receipt": payload})
 		r.Hub.Emit("TOOL_EXECUTED", sessionID, "APPOINTMENT", payload)
 		return payload

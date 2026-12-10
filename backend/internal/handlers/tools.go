@@ -246,35 +246,40 @@ func (h *Handler) TriggerDoctorDelay(c *gin.Context) {
 // Freezes autonomous booking, logs an audit event, and generates the 3-second Whisper Brief for the nurse.
 func (h *Handler) EscalateToStaff(c *gin.Context) {
 	var req struct {
-		SessionID string `json:"session_id"`
-		Patient   string `json:"patient_name"`
-		Reason    string `json:"reason"`
-		Severity  string `json:"severity"` // CRITICAL, HIGH, ROUTINE
-		Summary   string `json:"transcript_summary"`
+		PatientName string `json:"patient_name"`
+		Reason      string `json:"reason"`
+		Symptoms    string `json:"symptoms"`
+		Urgency     string `json:"urgency"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	// Persist the escalation event in the audit log
-	h.logAudit(req.SessionID, "RED_FLAG_ESCALATION", req)
+	if req.Urgency == "" {
+		req.Urgency = "CRITICAL"
+	}
 
-	whisper := fmt.Sprintf("Incoming %s handoff: %s. Reason: %s.", req.Severity, req.Patient, req.Reason)
+	brief := fmt.Sprintf("[%s] %s — %s (%s)", req.Urgency, req.PatientName, req.Reason, req.Symptoms)
 
-	// [NEW] Broadcast high-priority Red-Flag Escalation + 3s Whisper Brief to Nurse Console
-	h.Hub.Emit("RED_FLAG_ESCALATED", req.SessionID, "ESCALATION", gin.H{
-		"booking_frozen": true,
-		"whisper_brief":  whisper,
-		"triage_card":    req,
+	h.Store.DB.Create(&models.AuditEvent{
+		SessionID:   "LIVE-CALL",
+		EventType:   "STAFF_ESCALATION_" + req.Urgency,
+		PayloadJSON: brief,
 	})
 
-	// Return structured payload for the React Supervisor Console and headset Whisper synthesis
+	h.Hub.Emit("RED_FLAG_ESCALATED", "CALLER", "ESCALATION", gin.H{
+		"patient_name":  req.PatientName,
+		"reason":        req.Reason,
+		"symptoms":      req.Symptoms,
+		"urgency":       req.Urgency,
+		"whisper_brief": brief,
+	})
+
 	c.JSON(http.StatusOK, gin.H{
-		"status":         "ESCALATED_TO_TRIAGE_NURSE",
-		"booking_frozen": true,
-		"whisper_brief":  whisper,
-		"triage_card":    req,
+		"status":        "ESCALATED",
+		"urgency":       req.Urgency,
+		"whisper_brief": brief,
 	})
 }
 
